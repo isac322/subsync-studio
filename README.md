@@ -51,6 +51,6 @@ cargo test --locked --release -- --include-ignored
 
 The media tests generate their own clips with FFmpeg and require libx264, libmpv, MKVToolNix and a system font. `scripts/packages.sh` builds Debian and RPM packages from the release binary using nFPM 2.49.2. The [workflow](.github/workflows/ci.yml) builds Linux packages on Ubuntu 24.04, builds the Nix flake and publishes checksummed artifacts for matching `vX.Y.Z` tags.
 
-To prepare an Arch submission after publishing a tag, run `packaging/arch/prepare-aur.sh 0.1.0 ../subsync-studio-aur` from the source root. This writes `PKGBUILD` and `.SRCINFO` into a new directory. Verify with `makepkg --verifysource`, `makepkg` and `namcap` before uploading. The script does not submit to AUR.
+To prepare an Arch submission after publishing a tag, run `packaging/arch/prepare-aur.sh 0.1.1 ../subsync-studio-aur` from the source root. This writes `PKGBUILD` and `.SRCINFO` into a new directory. Verify with `makepkg --verifysource`, `makepkg` and `namcap` before uploading. The script does not submit to AUR.
 
 Licensed under [GPL-3.0-or-later](LICENSE). Subsync Studio is independent of the KDE project and other similarly named subtitle applications.

@@ -93,6 +93,8 @@ impl Studio {
             motion_start: Instant::now(),
             details: false,
         };
+        // Wayland does not propagate the initial titlebar option to the compositor.
+        window.set_window_title(desktop::NAME);
         cx.observe_window_activation(window, |_, _, cx| cx.notify())
             .detach();
         let view = cx.weak_entity();
@@ -134,11 +136,11 @@ impl Studio {
         cx.notify();
     }
     fn request_close(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self
-            .entries
-            .iter()
-            .any(|e| e.stage.running() || e.stage.pending() || e.stage == Stage::Ready)
-        {
+        if self.entries.iter().any(|e| {
+            e.stage.running()
+                || e.stage.pending()
+                || (e.preview.is_some() && e.stage != Stage::Saved)
+        }) {
             self.play(false);
             self.confirm_close = true;
             self.dialog_focus.focus(w);
@@ -165,7 +167,10 @@ impl Studio {
     fn keys(&mut self, event: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
         let ctrl = key.modifiers.control || (cfg!(target_os = "macos") && key.modifiers.platform);
-        if self.confirm_close || self.editor.is_some() || self.closing {
+        if self.confirm_close || self.editor.is_some() || self.closing || key.modifiers.alt {
+            return;
+        }
+        if event.is_held && !matches!(key.key.as_str(), "left" | "right" | "up" | "down") {
             return;
         }
         match (ctrl, key.key.as_str()) {
@@ -349,8 +354,8 @@ impl Studio {
     }
     fn tick(&mut self, w: &mut Window, cx: &mut Context<Self>) -> u64 {
         #[cfg(target_os = "linux")]
-        if !self.closing && !self.confirm_close {
-            while let Some(request) = self.session.as_ref().and_then(desktop::Session::next) {
+        if !self.closing && !self.confirm_close && self.editor.is_none() {
+            if let Some(request) = self.session.as_ref().and_then(desktop::Session::next) {
                 w.activate_window();
                 self.launch(request, w, cx);
                 cx.notify();

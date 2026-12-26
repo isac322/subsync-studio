@@ -1,6 +1,6 @@
 [package]
 name = "subsync-studio"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Synchronize SRT subtitles with MKV audio and preview the result"
 repository = "https://github.com/isac322/subsync-studio"
