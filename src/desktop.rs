@@ -140,8 +140,11 @@ mod linux {
                 .method_timeout(Duration::from_secs(3))
                 .serve_at(PATH, Instance(tx))?
                 .build()?;
-            match connection.request_name(ID) {
-                Ok(()) => Ok(Some(Self {
+            // zbus defaults allow a new process to replace the current owner.
+            match connection
+                .request_name_with_flags(ID, zbus::fdo::RequestNameFlags::DoNotQueue.into())
+            {
+                Ok(_) => Ok(Some(Self {
                     connection,
                     requests,
                     last: None,
@@ -172,44 +175,52 @@ mod linux {
                 return;
             }
             self.last = Some((active, percent));
-            let conn = self.connection.clone();
-            // Keep the UI thread independent from the notification service.
-            let _ = std::thread::Builder::new()
-                .name("desktop-status".into())
-                .spawn(move || {
-                    let properties = HashMap::from([
-                        ("progress-visible", Value::from(active > 0)),
-                        ("progress", Value::from(percent as f64 / 100.)),
-                        ("count-visible", Value::from(active > 1)),
-                        ("count", Value::from(active as i64)),
-                    ]);
-                    let _ = conn.emit_signal(
-                        None::<&str>,
-                        PATH,
-                        "com.canonical.Unity.LauncherEntry",
-                        "Update",
-                        &("application://com.bhyoo.SubsyncStudio.desktop", properties),
-                    );
-                    if let Some(body) = notice {
-                        let hints = HashMap::from([("desktop-entry", Value::from(ID))]);
-                        let _ = conn.call_method(
-                            Some("org.freedesktop.Notifications"),
-                            "/org/freedesktop/Notifications",
-                            Some("org.freedesktop.Notifications"),
-                            "Notify",
-                            &(
-                                NAME,
-                                0u32,
-                                ID,
-                                NAME,
-                                body,
-                                Vec::<String>::new(),
-                                hints,
-                                5000i32,
-                            ),
-                        );
-                    }
-                });
+            let conn = self.connection.inner().clone();
+            self.connection
+                .inner()
+                .executor()
+                .spawn(
+                    async move {
+                        let properties = HashMap::from([
+                            ("progress-visible", Value::from(active > 0)),
+                            ("progress", Value::from(percent as f64 / 100.)),
+                            ("count-visible", Value::from(active > 1)),
+                            ("count", Value::from(active as i64)),
+                        ]);
+                        let _ = conn
+                            .emit_signal(
+                                None::<&str>,
+                                PATH,
+                                "com.canonical.Unity.LauncherEntry",
+                                "Update",
+                                &("application://com.bhyoo.SubsyncStudio.desktop", properties),
+                            )
+                            .await;
+                        if let Some(body) = notice {
+                            let hints = HashMap::from([("desktop-entry", Value::from(ID))]);
+                            let _ = conn
+                                .call_method(
+                                    Some("org.freedesktop.Notifications"),
+                                    "/org/freedesktop/Notifications",
+                                    Some("org.freedesktop.Notifications"),
+                                    "Notify",
+                                    &(
+                                        NAME,
+                                        0u32,
+                                        ID,
+                                        NAME,
+                                        body,
+                                        Vec::<String>::new(),
+                                        hints,
+                                        5000i32,
+                                    ),
+                                )
+                                .await;
+                        }
+                    },
+                    "desktop-status",
+                )
+                .detach();
         }
     }
 }

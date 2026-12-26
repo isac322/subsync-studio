@@ -20,6 +20,7 @@
             ./Cargo.toml
             ./Cargo.lock
             ./LICENSE
+            ./THIRD-PARTY-NOTICES
             ./src
             ./scripts/install.sh
             ./packaging/linux/com.bhyoo.SubsyncStudio.desktop

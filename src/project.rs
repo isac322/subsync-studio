@@ -149,10 +149,12 @@ impl Settings {
     }
     pub fn load() -> Result<Self> {
         let path = Self::path()?;
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        Ok(serde_json::from_slice(&fs::read(path)?)?)
+        let bytes = match fs::read(&path) {
+            Ok(data) => data,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => return Err(err.into()),
+        };
+        Ok(serde_json::from_slice(&bytes)?)
     }
     pub fn save(&self) -> Result<()> {
         if self.meta.language.is_empty()

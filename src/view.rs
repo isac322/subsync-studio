@@ -1116,7 +1116,7 @@ impl Render for Studio {
         root.id("studio")
             .relative()
             .track_focus(&self.workspace_focus)
-            .on_key_down(cx.listener(|a, e, w, cx| a.keys(e, w, cx)))
+            .capture_key_down(cx.listener(|a, e, w, cx| a.keys(e, w, cx)))
             .border_1()
             .border_color(rgb(BASE))
             .drag_over::<ExternalPaths>(|s, _, _, _| s.border_color(rgb(ACCENT)))

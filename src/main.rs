@@ -192,7 +192,7 @@ impl Studio {
                 self.details = false;
                 self.notice = None;
             }
-            (false, "f1") => {
+            (false, "f1" | "F1") => {
                 self.open_settings(w, cx);
                 if let Some(editor) = &mut self.editor {
                     editor.about();
@@ -476,7 +476,7 @@ impl Studio {
         }
         if self.playing {
             16
-        } else if active > 0 || self.player.is_some() {
+        } else if active > 0 {
             60
         } else {
             140
@@ -505,7 +505,7 @@ impl Studio {
             .map(PathBuf::from)
             .or_else(|| self.last_dir.clone());
         let target = entry.map(|e| e.id);
-        let dialog = rfd::AsyncFileDialog::new().set_parent(window);
+        let dialog = rfd::AsyncFileDialog::new();
         cx.spawn_in(window, async move |this, cx| {
             let mut dialog = dialog.set_title("영상 또는 자막 선택");
             if let Some(dir) = dir {
@@ -580,7 +580,7 @@ impl Studio {
             return;
         }
         let id = entry.id;
-        let dialog = rfd::AsyncFileDialog::new().set_parent(window);
+        let dialog = rfd::AsyncFileDialog::new();
         cx.spawn_in(window, async move |this, cx| {
             let Some(file) = dialog
                 .set_title("다른 이름으로 저장")
