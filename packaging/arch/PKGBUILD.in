@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Maintainer: isac322
-# Generate PKGBUILD and .SRCINFO with prepare-aur.sh after publishing the tag.
+# Maintainer: Byeonghoon Yoo <bhyoo@bhyoo.com>
 
 pkgname=subsync-studio
 pkgver=0.1.1
@@ -41,6 +40,7 @@ build() {
     cd "$pkgname-$pkgver"
     export CARGO_HOME="$srcdir/cargo-home"
     export CARGO_TARGET_DIR="$srcdir/target"
+    export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$srcdir=/usr/src/$pkgname"
     export RUSTUP_TOOLCHAIN=stable
     cargo build --frozen --release --bin "$pkgname"
 }

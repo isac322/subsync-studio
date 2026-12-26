@@ -32,11 +32,11 @@ read -r checksum _ < <(sha256sum < "$archive")
 mkdir -- "$work/submission"
 (
     cd -- "$work/submission"
-    bsdtar -xOf "$archive" "$name/packaging/arch/PKGBUILD.in" > PKGBUILD
+    cp "$repo/packaging/arch/PKGBUILD.in" PKGBUILD
     printf "\nsha256sums=('%s')\n" "$checksum" >> PKGBUILD
     makepkg --printsrcinfo > .SRCINFO
     if ! grep -Fxq $'\tsource = '"$name.tar.gz::$url" .SRCINFO; then
-        printf 'The tagged recipe does not match the source URL: %s\n' "$url" >&2
+        printf 'The local recipe does not match the source URL: %s\n' "$url" >&2
         exit 1
     fi
 )
