@@ -50,3 +50,5 @@ package() {
     cd "$pkgname-$pkgver"
     DESTDIR="$pkgdir" PREFIX=/usr BINARY="$srcdir/target/release/$pkgname" bash scripts/install.sh
 }
+
+sha256sums=('079222f5881df1d44e6cae1678af21e309689813359c26b8e262a1b8d44f056f')

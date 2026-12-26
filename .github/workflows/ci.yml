@@ -34,7 +34,7 @@ jobs:
       - name: Validate sources and desktop metadata
         run: |
           cargo fmt --check
-          shellcheck scripts/*.sh packaging/arch/*.sh
+          shellcheck scripts/*.sh
           desktop-file-validate packaging/linux/*.desktop
           appstreamcli validate --no-net packaging/linux/*.xml
           cargo clippy --locked --release --all-targets -- -D warnings
@@ -95,3 +95,10 @@ jobs:
           test "$GITHUB_REF_NAME" = "v$version"
           (cd dist && sha256sum -c SHA256SUMS)
           gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "Subsync Studio $version" --generate-notes
+  aur:
+    needs: release
+    permissions:
+      contents: write
+    uses: ./.github/workflows/aur.yml
+    with:
+      tag: ${{ github.ref_name }}

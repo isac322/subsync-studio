@@ -1,0 +1,99 @@
+name: AUR publishing
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Latest published release tag
+        required: true
+        type: string
+      publish:
+        description: Push to GitHub main and AUR (off for a local simulation)
+        type: boolean
+        default: false
+permissions:
+  contents: write
+concurrency:
+  group: aur-publishing
+  cancel-in-progress: false
+jobs:
+  prepare:
+    if: github.repository == 'isac322/subsync-studio' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      commit: ${{ steps.stage.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Require a published, current release from main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" = "$TAG"
+          git merge-base --is-ancestor "refs/tags/$TAG" HEAD
+      - name: Generate checksums and .SRCINFO using Arch Linux
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          docker run --rm -v "$PWD/packaging/aur:/project/packaging/aur" \
+            -v "$PWD/scripts:/project/scripts:ro" -e TAG -e BUILDER_UID="$(id -u)" \
+            archlinux:base-devel bash -euc '
+              pacman -Syu --noconfirm --needed namcap
+              useradd --no-create-home --uid "$BUILDER_UID" --home-dir /tmp builder
+              runuser -u builder -- /project/scripts/update-aur.sh "$TAG"
+            '
+      - name: Test the exact subtree and record metadata
+        id: stage
+        env:
+          TAG: ${{ inputs.tag }}
+          PUBLISH: ${{ github.event_name == 'push' || inputs.publish }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- packaging/aur/PKGBUILD packaging/aur/.SRCINFO
+          if ! git diff --cached --quiet; then
+            git commit -m "Update AUR recipe for $TAG" -- packaging/aur
+          fi
+          git init --bare "$RUNNER_TEMP/aur.git"
+          scripts/push-aur.sh "$RUNNER_TEMP/aur.git"
+          git --git-dir="$RUNNER_TEMP/aur.git" ls-tree -r master
+          if [[ $PUBLISH == true ]]; then
+            git push origin HEAD:refs/heads/main
+          fi
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+  publish:
+    needs: prepare
+    if: github.event_name == 'push' || inputs.publish
+    environment: aur
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Publish only the package subtree
+        env:
+          AUR_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          umask 077
+          key=$(mktemp)
+          hosts=$(mktemp)
+          trap 'rm -f "$key" "$hosts"' EXIT
+          printf '%s\n' "$AUR_KEY" > "$key"
+          unset AUR_KEY
+          echo 'aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN' > "$hosts"
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$hosts"
+          scripts/push-aur.sh ssh://aur@aur.archlinux.org/subsync-studio.git

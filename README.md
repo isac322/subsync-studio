@@ -51,6 +51,9 @@ cargo test --locked --release -- --include-ignored
 
 The media tests generate their own clips with FFmpeg and require libx264, libmpv, MKVToolNix and a system font. `scripts/packages.sh` builds Debian and RPM packages from the release binary using nFPM 2.49.2. The [workflow](.github/workflows/ci.yml) builds Linux packages on Ubuntu 24.04, builds the Nix flake and publishes checksummed artifacts for matching `vX.Y.Z` tags.
 
-To prepare an Arch submission after publishing a tag, run `packaging/arch/prepare-aur.sh 0.1.1 ../subsync-studio-aur` from the source root. This writes `PKGBUILD` and `.SRCINFO` into a new directory. Verify with `makepkg --verifysource`, `makepkg` and `namcap` before uploading. The script does not submit to AUR.
+### AUR publishing
+The [Arch package](packaging/aur) lives on `main`. Once Linux and Nix checks pass and GitHub publishes a release, [AUR publishing](.github/workflows/aur.yml) downloads the tagged source, updates the checksum, regenerates `.SRCINFO` with `makepkg` and checks the package with `namcap`. A new version resets `pkgrel` to 1. The workflow commits changes to `main` after tagging so the checksum never refers to an archive containing its own digest.
+Only the two package files and their subtree history go to the AUR `master` branch. Divergent history, older versions and checksum changes for an existing version stop publication. The `aur` GitHub environment holds the dedicated `AUR_SSH_PRIVATE_KEY` secret. Its public key must be registered with the AUR maintainer account.
+To verify or retry the latest release, run **Actions → AUR publishing → Run workflow** from `main` with the release tag. Leave **Push to GitHub main and AUR** off for a simulation against a temporary bare repository. Turn it on to publish without rebuilding the GitHub release.
 
 Licensed under [GPL-3.0-or-later](LICENSE). Subsync Studio is independent of the KDE project and other similarly named subtitle applications.
