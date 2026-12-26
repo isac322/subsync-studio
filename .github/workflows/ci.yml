@@ -1,0 +1,97 @@
+name: Linux CI and release
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: linux-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 3
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install build and playback libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libfontconfig1-dev libfreetype-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libx11-xcb-dev libvulkan1 libmpv2 ffmpeg mkvtoolnix fonts-dejavu-core fonts-noto-cjk appstream desktop-file-utils rpm libasound2-dev libssl-dev libzstd-dev
+          rustup toolchain install 1.100.1 --profile minimal --component clippy,rustfmt
+          rustup override set 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: linux-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Validate sources and desktop metadata
+        run: |
+          cargo fmt --check
+          shellcheck scripts/*.sh packaging/arch/*.sh
+          desktop-file-validate packaging/linux/*.desktop
+          appstreamcli validate --no-net packaging/linux/*.xml
+          cargo clippy --locked --release --all-targets -- -D warnings
+      - name: Run tests with real media tools
+        run: cargo test --locked --release -- --include-ignored
+      - name: Build and verify install layout
+        run: |
+          cargo build --locked --release
+          DESTDIR="$RUNNER_TEMP/stage" scripts/install.sh
+          "$RUNNER_TEMP/stage/usr/bin/subsync-studio" --version
+          mkdir -p dist
+          version=$(python3 -c 'import tomllib;print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
+          tar -C "$RUNNER_TEMP/stage" -czf "dist/subsync-studio-$version-x86_64.tar.gz" usr
+      - name: Package and inspect Debian and RPM archives
+        run: |
+          curl -fsSL --retry 3 https://github.com/goreleaser/nfpm/releases/download/v2.49.2/nfpm_2.49.2_Linux_x86_64.tar.gz -o "$RUNNER_TEMP/nfpm.tar.gz"
+          echo "494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15  $RUNNER_TEMP/nfpm.tar.gz" | sha256sum -c -
+          tar -xf "$RUNNER_TEMP/nfpm.tar.gz" -C "$RUNNER_TEMP" nfpm
+          NFPM="$RUNNER_TEMP/nfpm" scripts/packages.sh
+          dpkg-deb -x dist/*.deb "$RUNNER_TEMP/deb"
+          cmp target/release/subsync-studio "$RUNNER_TEMP/deb/usr/bin/subsync-studio"
+          rpm -qpl dist/*.rpm | grep -Fx /usr/bin/subsync-studio
+          (cd dist && sha256sum -- *.deb *.rpm *.tar.gz > SHA256SUMS)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: linux-x86_64
+          path: dist/*
+          if-no-files-found: error
+  nix:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: DeterminateSystems/nix-installer-action@c8249a3f7a40404c74628cf4686960563414c544
+      - run: nix build --no-write-lock-file -L .#subsync-studio
+      - run: result/bin/subsync-studio --version
+  release:
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    needs: [linux, nix]
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: linux-x86_64
+          path: dist
+      - name: Publish verified tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(python3 -c 'import tomllib;print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
+          test "$GITHUB_REF_NAME" = "v$version"
+          (cd dist && sha256sum -c SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "Subsync Studio $version" --generate-notes

@@ -1,0 +1,15 @@
+/target/
+/dist/
+/Subsync
+/subsync-studio
+/result*
+/.codegraph
+/.idea/
+/.direnv/
+.env*
+*.mkv
+*.srt
+*.pkg.tar.*
+*.deb
+*.rpm
+/sync_mkv.py

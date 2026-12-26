@@ -1,0 +1,28 @@
+[Desktop Entry]
+Type=Application
+Name=Subsync Studio
+GenericName=Subtitle Synchronizer
+GenericName[ko]=자막 싱크 편집기
+Comment=Align SRT subtitles with audio and save a new MKV
+Comment[ko]=대사에 자막을 맞추고 새 MKV로 저장합니다
+Exec=subsync-studio %F
+Icon=com.bhyoo.SubsyncStudio
+StartupWMClass=com.bhyoo.SubsyncStudio
+Terminal=false
+Categories=AudioVideo;Video;AudioVideoEditing;
+MimeType=video/x-matroska;application/x-subrip;
+Keywords=MKV;SRT;subtitle;sync;Matroska;
+Keywords[ko]=MKV;SRT;자막;싱크;동기화;
+Actions=Open;Settings;
+
+[Desktop Action Open]
+Name=Open Files
+Name[ko]=파일 열기
+Exec=subsync-studio --open
+Icon=document-open
+
+[Desktop Action Settings]
+Name=Settings
+Name[ko]=설정
+Exec=subsync-studio --settings
+Icon=configure

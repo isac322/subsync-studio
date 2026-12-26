@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="960" height="464" viewBox="0 0 480 232">
+  <!-- GPUI 0.2 uploads SVG image pixels in BGRA order. -->
+  <defs>
+    <radialGradient id="halo">
+      <stop stop-color="#477cff" stop-opacity=".17"/>
+      <stop offset="1" stop-color="#467aff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="clip" x2="0" y2="1">
+      <stop stop-color="#699aff" stop-opacity=".34"/>
+      <stop offset="1" stop-color="#548cff" stop-opacity=".1"/>
+    </linearGradient>
+    <linearGradient id="line" gradientUnits="userSpaceOnUse" x1="240" y1="37" x2="240" y2="213">
+      <stop stop-color="#add4ff"/>
+      <stop offset=".83" stop-color="#72a4ff"/>
+      <stop offset="1" stop-color="#72a4ff" stop-opacity="0"/>
+    </linearGradient>
+    <pattern id="ticks" width="40" height="12" patternUnits="userSpaceOnUse">
+      <path d="M1 0v8m10-8v4m10-4v4m10-4v4" stroke="#aaa4a3" stroke-opacity=".48" stroke-width="1.4"/>
+    </pattern>
+    <g id="words" fill="none" stroke-width="4" stroke-linecap="round">
+      <path d="M0 0h20m8 0h36m8 0h9M12 10h34m8 0h14"/>
+    </g>
+  </defs>
+  <ellipse cx="240" cy="115" rx="203" ry="115" fill="url(#halo)"/>
+  <rect x="77" y="36" width="326" height="10" fill="url(#ticks)"/>
+  <g fill="#302b2b" stroke="#494342">
+    <rect x="72" y="158" width="90" height="37" rx="8"/>
+    <rect x="318" y="158" width="90" height="37" rx="8"/>
+  </g>
+  <g stroke="#928789" opacity=".72">
+    <use xlink:href="#words" transform="translate(89 171) scale(.7 1)"/>
+    <use xlink:href="#words" transform="translate(335 171) scale(.7 1)"/>
+  </g>
+  <rect x="172" y="158" width="136" height="37" rx="8" fill="url(#clip)" stroke="#6795ff" stroke-width="1.4"/>
+  <use xlink:href="#words" transform="translate(199 171)" stroke="#c8e3ff"/>
+  <path d="M240 37V158M240 195V213" stroke="url(#line)" stroke-width="1.6"/>
+  <path d="M233 30q0-3 3-3h8q3 0 3 3v6l-7 7-7-7z" fill="#77a6ff"/>
+</svg>

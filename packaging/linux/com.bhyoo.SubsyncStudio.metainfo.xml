@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.bhyoo.SubsyncStudio</id>
+  <name>Subsync Studio</name>
+  <summary>Align subtitles with dialogue and preview the timing</summary>
+  <summary xml:lang="ko">영상의 대사에 자막을 맞추고 싱크 확인</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <developer id="com.bhyoo"><name>Subsync Studio contributors</name></developer>
+  <description>
+    <p>Drop an MKV video or SRT subtitle into the queue. Subsync Studio finds the matching file, measures the timing difference and checks for drift across the video.</p>
+    <p>Preview the subtitles with the selected audio track, adjust their timing and save a new MKV without re-encoding. The interface is in Korean.</p>
+    <p xml:lang="ko">MKV 영상이나 SRT 자막을 넣으면 같은 이름의 파일을 찾아 대사와 자막 사이의 시간차를 보정합니다. 결과를 미리 보고 원본을 유지한 채 새 MKV로 저장할 수 있습니다.</p>
+  </description>
+  <launchable type="desktop-id">com.bhyoo.SubsyncStudio.desktop</launchable>
+  <url type="homepage">https://github.com/isac322/subsync-studio</url>
+  <url type="bugtracker">https://github.com/isac322/subsync-studio/issues</url>
+  <url type="vcs-browser">https://github.com/isac322/subsync-studio</url>
+  <content_rating type="oars-1.1"/>
+  <supports><control>pointing</control><control>keyboard</control></supports>
+  <releases><release version="0.1.0" date="2026-12-26"/></releases>
+</component>

@@ -1,0 +1,56 @@
+# Subsync Studio
+
+[![Linux CI and release](https://github.com/isac322/subsync-studio/actions/workflows/ci.yml/badge.svg)](https://github.com/isac322/subsync-studio/actions/workflows/ci.yml)
+
+Match SRT subtitles to dialogue, preview the result and save a new MKV without re-encoding. Subsync Studio is a Rust and GPUI desktop application for Linux. The interface is in Korean.
+
+## 자막 맞추기
+
+1. MKV 영상이나 SRT 자막을 창에 놓으세요. 같은 폴더에서 이름이 같은 파일을 찾아 작업 목록에 추가합니다. 이름이 다르면 영상과 자막을 함께 선택하거나 파일 정보에서 연결하세요.
+2. 기본 오디오로 분석합니다. 다른 트랙을 쓰려면 파일 정보에서 선택하세요. 분석 중에는 먼저 해당 작업을 취소하세요.
+3. 초반, 중반, 후반 대사를 재생해 싱크를 확인하세요. `−`와 `+`로 50ms씩 조절할 수 있습니다.
+4. **자막 넣어 저장**을 누르면 영상 옆에 `.ko.mkv` 파일이 생깁니다. 원본 파일은 유지합니다. 저장 전에 새 자막을 다시 추출해 시간과 내용을 확인합니다.
+
+여러 편을 한 번에 넣으면 CPU, 메모리와 디스크 상태에 따라 작업을 배분합니다. 설정에서 자동 저장과 동시 작업 수를 바꿀 수 있습니다. 미리보기에서 지원되는 하드웨어 디코더를 자동으로 선택합니다.
+
+## Install
+
+Download the x86-64 package and `SHA256SUMS` from [Releases](https://github.com/isac322/subsync-studio/releases). Verify your download with `sha256sum --ignore-missing -c SHA256SUMS`. Install the local file with `sudo apt install ./subsync-studio-*-x86_64.deb` or `sudo dnf install ./subsync-studio-*-x86_64.rpm`. Some distributions require additional multimedia repositories for FFmpeg, MKVToolNix or libmpv.
+
+For Nix with flakes enabled, run `nix run github:isac322/subsync-studio`. To build locally, run `nix build .#subsync-studio`. A development shell is available with `nix develop`.
+
+### Build from source
+
+Use Rust 1.100.1, a C/C++ toolchain, pkg-config, XCB, xkbcommon with X11 support, Wayland and fontconfig development files. The GUI needs Vulkan, a Korean font and a working desktop file chooser portal. Install FFmpeg (including ffprobe), MKVToolNix (mkvmerge and mkvextract), and libmpv for playback. On Arch Linux, install `base-devel rust ffmpeg mkvtoolnix-cli mpv libxkbcommon-x11 libxcb wayland vulkan-icd-loader noto-fonts-cjk` and your GPU driver. KDE Plasma uses `xdg-desktop-portal-kde`.
+
+```sh
+cargo build --locked --release
+PREFIX="$HOME/.local" scripts/install.sh
+```
+
+Make sure `~/.local/bin` is in the desktop session's PATH. Open Subsync Studio in the application launcher or run `subsync-studio movie.mkv movie.srt`. File associations are registered without changing the default video player. Subsequent launches send files to the running application over the session bus.
+
+| Action | Keyboard |
+| --- | --- |
+| Open, save, save as | Ctrl+O, Ctrl+S, Ctrl+Shift+S |
+| Play or pause, seek five seconds | Space, Left/Right |
+| Select or remove a job | Up/Down, Delete |
+| Preferences, help, quit | Ctrl+Comma, F1, Ctrl+Q |
+
+## Timing limits
+
+The app fits a time offset and a constant playback-rate difference. When a suitable embedded subtitle index is available, it checks candidate timings against selected audio samples across the film. Otherwise it analyzes the full audio stream. Audio checks are statistical and can miss local edits. Different cuts, sparse speech or short subtitles can cause rejection. Review before saving, especially with dubbed tracks. Existing tracks are retained, including any existing Korean tracks.
+
+## Development and packaging
+
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --release -- --include-ignored
+```
+
+The media tests generate their own clips with FFmpeg and require libx264, libmpv, MKVToolNix and a system font. `scripts/packages.sh` builds Debian and RPM packages from the release binary using nFPM 2.49.2. The [workflow](.github/workflows/ci.yml) builds Linux packages on Ubuntu 24.04, builds the Nix flake and publishes checksummed artifacts for matching `vX.Y.Z` tags.
+
+To prepare an Arch submission after publishing a tag, run `packaging/arch/prepare-aur.sh 0.1.0 ../subsync-studio-aur` from the source root. This writes `PKGBUILD` and `.SRCINFO` into a new directory. Verify with `makepkg --verifysource`, `makepkg` and `namcap` before uploading. The script does not submit to AUR.
+
+Licensed under [GPL-3.0-or-later](LICENSE). Subsync Studio is independent of the KDE project and other similarly named subtitle applications.
