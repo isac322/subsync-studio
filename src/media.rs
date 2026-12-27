@@ -1154,6 +1154,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires MKVToolNix"]
     fn unreadable_videos_are_explained_without_tool_output() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let video = dir.path().join("bad.mkv");
