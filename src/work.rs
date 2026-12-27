@@ -1,11 +1,11 @@
 use crate::{media, model::*, project::Settings, sync};
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use std::{
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc::{channel, Receiver, Sender},
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, Sender, channel},
     },
     thread,
     time::{Duration, Instant},

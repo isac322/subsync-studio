@@ -1,4 +1,4 @@
-use gpui::{px, size, App, Bounds, Window, WindowBounds};
+use gpui::{App, Bounds, Window, WindowBounds, px, size};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -22,7 +22,9 @@ impl Launch {
                     return None;
                 }
                 Some("--help" | "-h") => {
-                    println!("{NAME}\nsubsync-studio [--open | --settings] [--] [FILE.mkv FILE.srt ...]\n  --open       Open the system file chooser\n  --settings   Show preferences\n  --version    Show version");
+                    println!(
+                        "{NAME}\nsubsync-studio [--open | --settings] [--] [FILE.mkv FILE.srt ...]\n  --open       Open the system file chooser\n  --settings   Show preferences\n  --version    Show version"
+                    );
                     return None;
                 }
                 Some("--open") => launch.picker = true,
@@ -86,12 +88,11 @@ pub fn remember(window: &Window) {
         height: dimensions.height.into(),
         maximized: window.is_maximized(),
     };
-    if let Some(dir) = file.parent() {
-        if let Err(err) = std::fs::create_dir_all(dir)
+    if let Some(dir) = file.parent()
+        && let Err(err) = std::fs::create_dir_all(dir)
             .and_then(|_| std::fs::write(&file, serde_json::to_vec(&state)?))
-        {
-            eprintln!("Window state: {err}");
-        }
+    {
+        eprintln!("Window state: {err}");
     }
 }
 
@@ -104,7 +105,7 @@ mod linux {
         sync::mpsc::{self, Receiver, Sender},
         time::Duration,
     };
-    use zbus::{blocking::Connection, zvariant::Value};
+    use zbus::{Connection, Variant, connection::Builder, fdo::RequestNameFlags};
     const PATH: &str = "/com/bhyoo/SubsyncStudio";
     struct Instance(Sender<Launch>);
     #[zbus::interface(name = "com.bhyoo.SubsyncStudio")]
@@ -135,37 +136,43 @@ mod linux {
     }
     impl Session {
         pub fn connect(launch: &Launch) -> zbus::Result<Option<Self>> {
-            let (tx, requests) = mpsc::channel();
-            let connection = zbus::blocking::connection::Builder::session()?
-                .method_timeout(Duration::from_secs(3))
-                .serve_at(PATH, Instance(tx))?
-                .build()?;
-            // zbus defaults allow a new process to replace the current owner.
-            match connection
-                .request_name_with_flags(ID, zbus::fdo::RequestNameFlags::DoNotQueue.into())
-            {
-                Ok(_) => Ok(Some(Self {
-                    connection,
-                    requests,
-                    last: None,
-                })),
-                Err(zbus::Error::NameTaken) => {
-                    let paths: Vec<_> = launch
-                        .paths
-                        .iter()
-                        .map(|p| p.as_os_str().as_bytes())
-                        .collect();
-                    connection.call_method(
-                        Some(ID),
-                        PATH,
-                        Some(ID),
-                        "Activate",
-                        &(paths, launch.picker, launch.settings),
-                    )?;
-                    Ok(None)
+            zruntime::block_on(async {
+                let (tx, requests) = mpsc::channel();
+                let connection = Builder::session()
+                    .method_timeout(Duration::from_secs(3))
+                    .serve_at(PATH, Instance(tx))
+                    .build()
+                    .await?;
+                // Forward to the owner instead of replacing it or joining the queue.
+                match connection
+                    .request_name_with_flags(ID, RequestNameFlags::DO_NOT_QUEUE)
+                    .await
+                {
+                    Ok(_) => Ok(Some(Self {
+                        connection,
+                        requests,
+                        last: None,
+                    })),
+                    Err(zbus::Error::NameTaken) => {
+                        let paths: Vec<_> = launch
+                            .paths
+                            .iter()
+                            .map(|p| p.as_os_str().as_bytes())
+                            .collect();
+                        connection
+                            .call_method(
+                                Some(ID),
+                                PATH,
+                                Some(ID),
+                                "Activate",
+                                &(paths, launch.picker, launch.settings),
+                            )
+                            .await?;
+                        Ok(None)
+                    }
+                    Err(e) => Err(e),
                 }
-                Err(e) => Err(e),
-            }
+            })
         }
         pub fn next(&self) -> Option<Launch> {
             self.requests.try_recv().ok()
@@ -175,52 +182,46 @@ mod linux {
                 return;
             }
             self.last = Some((active, percent));
-            let conn = self.connection.inner().clone();
-            self.connection
-                .inner()
-                .executor()
-                .spawn(
-                    async move {
-                        let properties = HashMap::from([
-                            ("progress-visible", Value::from(active > 0)),
-                            ("progress", Value::from(percent as f64 / 100.)),
-                            ("count-visible", Value::from(active > 1)),
-                            ("count", Value::from(active as i64)),
-                        ]);
-                        let _ = conn
-                            .emit_signal(
-                                None::<&str>,
-                                PATH,
-                                "com.canonical.Unity.LauncherEntry",
-                                "Update",
-                                &("application://com.bhyoo.SubsyncStudio.desktop", properties),
-                            )
-                            .await;
-                        if let Some(body) = notice {
-                            let hints = HashMap::from([("desktop-entry", Value::from(ID))]);
-                            let _ = conn
-                                .call_method(
-                                    Some("org.freedesktop.Notifications"),
-                                    "/org/freedesktop/Notifications",
-                                    Some("org.freedesktop.Notifications"),
-                                    "Notify",
-                                    &(
-                                        NAME,
-                                        0u32,
-                                        ID,
-                                        NAME,
-                                        body,
-                                        Vec::<String>::new(),
-                                        hints,
-                                        5000i32,
-                                    ),
-                                )
-                                .await;
-                        }
-                    },
-                    "desktop-status",
-                )
-                .detach();
+            let conn = self.connection.clone();
+            zruntime::spawn(async move {
+                let properties = HashMap::from([
+                    ("progress-visible", Variant::from(active > 0)),
+                    ("progress", Variant::from(percent as f64 / 100.)),
+                    ("count-visible", Variant::from(active > 1)),
+                    ("count", Variant::from(active as i64)),
+                ]);
+                let _ = conn
+                    .emit_signal(
+                        None::<&str>,
+                        PATH,
+                        "com.canonical.Unity.LauncherEntry",
+                        "Update",
+                        &("application://com.bhyoo.SubsyncStudio.desktop", properties),
+                    )
+                    .await;
+                if let Some(body) = notice {
+                    let hints = HashMap::from([("desktop-entry", Variant::from(ID))]);
+                    let _ = conn
+                        .call_method(
+                            Some("org.freedesktop.Notifications"),
+                            "/org/freedesktop/Notifications",
+                            Some("org.freedesktop.Notifications"),
+                            "Notify",
+                            &(
+                                NAME,
+                                0u32,
+                                ID,
+                                NAME,
+                                body,
+                                Vec::<String>::new(),
+                                hints,
+                                5000i32,
+                            ),
+                        )
+                        .await;
+                }
+            })
+            .detach();
         }
     }
 }

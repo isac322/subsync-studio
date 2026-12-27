@@ -1,5 +1,5 @@
 use crate::model::*;
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use encoding_rs::{EUC_KR, UTF_16BE, UTF_16LE};
 use serde_json::Value;
 use std::borrow::Cow;
@@ -368,10 +368,9 @@ impl ReferenceTrack {
         if let Some(count) = props["tag_number_of_frames"]
             .as_str()
             .and_then(|v| v.parse::<usize>().ok())
+            && starts.len() != count
         {
-            if starts.len() != count {
-                return None;
-            }
+            return None;
         }
         Some(starts)
     }
@@ -1003,21 +1002,25 @@ mod tests {
                 let path = dir.path().join(name);
                 fs::write(
                     &path,
-                    format!("#!/bin/sh\nif [ \"$1\" != -J ]; then\n{script}\nfi\nexec mkvmerge \"$@\"\n"),
+                    format!(
+                        "#!/bin/sh\nif [ \"$1\" != -J ]; then\n{script}\nfi\nexec mkvmerge \"$@\"\n"
+                    ),
                 )?;
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
                 Ok(path.to_string_lossy().into_owned())
             };
             let unindexed = muxer("unindexed", "set -- \"$@\" --no-cues")?;
             let fallback = dir.path().join("색인 없음.mkv");
-            assert!(save(
-                &fallback,
-                &Tools {
-                    mkvmerge: unindexed.clone(),
-                    ..index_only.clone()
-                }
-            )
-            .is_err());
+            assert!(
+                save(
+                    &fallback,
+                    &Tools {
+                        mkvmerge: unindexed.clone(),
+                        ..index_only.clone()
+                    }
+                )
+                .is_err()
+            );
             assert!(!fallback.exists());
             save(
                 &fallback,
@@ -1106,10 +1109,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn rejects_non_regular_subtitle_inputs() {
-        assert!(read_srt(Path::new("/dev/null"))
-            .unwrap_err()
-            .to_string()
-            .contains("일반 자막 파일"));
+        assert!(
+            read_srt(Path::new("/dev/null"))
+                .unwrap_err()
+                .to_string()
+                .contains("일반 자막 파일")
+        );
     }
 
     #[test]

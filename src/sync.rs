@@ -1,8 +1,8 @@
 use crate::{
-    media::{self, run_output, ReferenceTrack},
+    media::{self, ReferenceTrack, run_output},
     model::{Analysis, Audio, Cue, Cut, Media, Progress, Task, Tools},
 };
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use std::io::{BufReader, Read};
 use std::ops::Range;
 use std::path::Path;
@@ -1455,22 +1455,24 @@ mod tests {
             .iter()
             .flat_map(|&time| std::iter::repeat_n(time, 10))
             .collect();
-        assert!(verify_samples(
-            Path::new("unneeded.mkv"),
-            &track,
-            &media,
-            &starts,
-            &reference,
-            &Tools {
-                ffprobe: String::new(),
-                ..Tools::default()
-            },
-            Task {
-                progress: PROGRESS,
-                cancel: &AtomicBool::new(false),
-            },
-        )?
-        .is_none());
+        assert!(
+            verify_samples(
+                Path::new("unneeded.mkv"),
+                &track,
+                &media,
+                &starts,
+                &reference,
+                &Tools {
+                    ffprobe: String::new(),
+                    ..Tools::default()
+                },
+                Task {
+                    progress: PROGRESS,
+                    cancel: &AtomicBool::new(false),
+                },
+            )?
+            .is_none()
+        );
         Ok(())
     }
 
@@ -1727,11 +1729,12 @@ mod tests {
                 f64::from(score) / (times.len() * VOICE_WINDOW) as f64
             })
             .collect();
-        assert!(fit
-            .scores
-            .iter()
-            .zip(scalar)
-            .all(|(a, b)| (a - b).abs() < 1e-12));
+        assert!(
+            fit.scores
+                .iter()
+                .zip(scalar)
+                .all(|(a, b)| (a - b).abs() < 1e-12)
+        );
         Ok(())
     }
 
@@ -1925,9 +1928,10 @@ mod tests {
         let sections = split_fit(&times, &speech_rise(&voice), &cancel).unwrap();
         assert_eq!(sections.len(), 21);
         let (_, cuts) = correct_sections(numbered(&times), &sections, i64::MAX).unwrap();
-        assert!(cuts
-            .iter()
-            .all(|cut| cut.change_ms > 0 && cut.dropped.is_empty()));
+        assert!(
+            cuts.iter()
+                .all(|cut| cut.change_ms > 0 && cut.dropped.is_empty())
+        );
     }
 
     #[test]
@@ -1978,10 +1982,12 @@ mod tests {
         let (times, mut voice, reference) = dialogue(1.0, 480);
         voice.fill(0);
         let result = estimate(times, &voice, &reference, PROGRESS, &AtomicBool::new(false));
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("음성 시작점이 불명확"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("음성 시작점이 불명확")
+        );
     }
 
     #[test]

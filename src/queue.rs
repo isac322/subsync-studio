@@ -192,10 +192,10 @@ impl Entry {
             self.audio = i;
             self.manual_track = true;
         }
-        if !self.manual_track {
-            if let Some(media) = &self.media {
-                self.audio = prefs.choose(&media.audio);
-            }
+        if !self.manual_track
+            && let Some(media) = &self.media
+        {
+            self.audio = prefs.choose(&media.audio);
         }
         self.prefs = prefs.clone();
         self.preview = None;

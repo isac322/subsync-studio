@@ -21,7 +21,7 @@ For Nix with flakes enabled, run `nix run github:isac322/subsync-studio`. To bui
 
 ### Build from source
 
-Use Rust 1.100.1, a C/C++ toolchain, pkg-config, XCB, xkbcommon with X11 support, Wayland and fontconfig development files. The GUI needs Vulkan, a Korean font and a working desktop file chooser portal. Install FFmpeg (including ffprobe), MKVToolNix (mkvmerge and mkvextract), and libmpv for playback. On Arch Linux, install `base-devel rust ffmpeg mkvtoolnix-cli mpv libxkbcommon-x11 libxcb wayland vulkan-icd-loader noto-fonts-cjk` and your GPU driver. KDE Plasma uses `xdg-desktop-portal-kde`.
+Use Rust 1.101.0 from `rust-toolchain.toml`, a C/C++ toolchain, pkg-config, XCB, xkbcommon with X11 support, Wayland and fontconfig development files. The GUI needs Vulkan, a Korean font and a working desktop file chooser portal. Install FFmpeg (including ffprobe), MKVToolNix (mkvmerge and mkvextract), and libmpv for playback. On Arch Linux, install `base-devel rust ffmpeg mkvtoolnix-cli mpv libxkbcommon-x11 libxcb wayland vulkan-icd-loader noto-fonts-cjk` and your GPU driver. KDE Plasma uses `xdg-desktop-portal-kde`.
 
 ```sh
 cargo build --locked --release

@@ -1,7 +1,8 @@
 [package]
 name = "subsync-studio"
 version = "0.1.1"
-edition = "2021"
+edition = "2024"
+rust-version = "1.101"
 description = "Synchronize SRT subtitles with MKV audio and preview the result"
 repository = "https://github.com/isac322/subsync-studio"
 license = "GPL-3.0-or-later"
@@ -12,25 +13,26 @@ name = "subsync-studio"
 path = "src/main.rs"
 
 [dependencies]
-# GPUI's zed-async-tar uses xattr 0.2, which needs libc's legacy ENOATTR.
-libc = "=0.2.183"
+libc = "0.2"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 webrtc-vad = "0.4"
-libloading = "0.8"
+libloading = "0.9"
 encoding_rs = "0.8"
-gpui = "=0.2.2"
-gpui-component = "=0.5.1"
-gpui-component-assets = "=0.5.1"
-image = {version = "0.25", default-features = false}
+gpui = "0.3"
+gpui_platform = { version = "0.3", features = ["font-kit", "wayland", "x11"] }
+gpui-component = "1.1"
+gpui-kit-assets = { version = "1.1", features = ["bundled"] }
+image = {version = "0.25", default-features = false, features = ["jpeg"]}
 directories = "6"
-sysinfo = { version = "0.37", default-features = false, features = ["system"] }
-rfd = "0.15"
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+rfd = "0.18"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-zbus = "5.19"
+zbus = "6.9"
+zruntime = { version = "0.2.5", default-features = false, features = ["helper"] }
 
 [profile.dev]
 debug = 0
