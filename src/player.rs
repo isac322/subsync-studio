@@ -872,6 +872,7 @@ mod tests {
             text: "Preview".into(),
         }];
         let library = std::env::var("MPV_TEST_LIBRARY").unwrap_or_default();
+        keep_loaded(&library)?;
         let h264_decoder = std::env::var("MPV_TEST_DECODER").ok();
 
         for (codec, pixel_format, expected) in [
@@ -966,6 +967,7 @@ mod tests {
         assert!(status.success());
 
         let library = std::env::var("MPV_TEST_LIBRARY").unwrap_or_default();
+        keep_loaded(&library)?;
         let mut player = Player::open(&video, &external, 1, &library, Some(c"null"))?;
         let frame = frame_at(&mut player, 0.0, false)?;
         let (pixels, width, height) = frame;
@@ -1006,6 +1008,13 @@ mod tests {
         assert!(!player.playing());
         player.seek(0.0);
         assert!(!player.ended());
+        Ok(())
+    }
+
+    /// Closing the last player unloads libmpv while its threads may still run,
+    /// which can crash the tests.
+    fn keep_loaded(library: &str) -> Result<()> {
+        std::mem::forget(Api::load(library)?);
         Ok(())
     }
 
