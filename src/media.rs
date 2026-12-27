@@ -140,30 +140,50 @@ pub(crate) fn run_output<T: Send>(
     Ok(value)
 }
 
+fn read_all(mut stdout: ChildStdout) -> Result<Vec<u8>> {
+    let mut output = Vec::new();
+    stdout.read_to_end(&mut output)?;
+    Ok(output)
+}
+
 fn run(command: &mut Command, phase: &str, cancel: &AtomicBool) -> Result<Vec<u8>> {
-    let (output, status, diagnostics) = run_captured(command, phase, cancel, |mut stdout| {
-        let mut output = Vec::new();
-        stdout.read_to_end(&mut output)?;
-        Ok(output)
-    })?;
+    let (output, status, diagnostics) = run_captured(command, phase, cancel, read_all)?;
     check_status(status, diagnostics, phase, &output)?;
     Ok(output)
 }
 
-#[derive(serde::Deserialize)]
+// mkvmerge leaves out everything it could not read from the file.
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
 struct Identification {
     container: Value,
     tracks: Vec<Value>,
     chapters: Value,
+    errors: Vec<Value>,
 }
 
 fn identify(video: &Path, tools: &Tools, cancel: &AtomicBool) -> Result<Identification> {
-    let json = run(
+    let failure = "영상 정보를 읽지 못했습니다.";
+    let (json, status, diagnostics) = run_captured(
         Command::new(&tools.mkvmerge).arg("-J").arg(video),
-        "영상 정보를 읽지 못했습니다.",
+        failure,
         cancel,
+        read_all,
     )?;
-    serde_json::from_slice(&json).context("영상 정보의 형식이 올바르지 않습니다.")
+    let info = serde_json::from_slice::<Identification>(&json);
+    if let Ok(info) = &info {
+        ensure!(
+            info.errors.is_empty(),
+            "영상 파일을 읽을 수 없습니다. 파일이 손상되었거나 읽기 권한이 없습니다."
+        );
+    }
+    check_status(status, diagnostics, failure, &json)?;
+    let info = info.context("영상 정보의 형식이 올바르지 않습니다.")?;
+    ensure!(
+        info.container["supported"] == true,
+        "영상 파일을 인식할 수 없습니다. MKV가 아니거나 손상된 파일입니다."
+    );
+    Ok(info)
 }
 
 fn flag(track: &Value, name: &str, default: bool) -> bool {
@@ -198,6 +218,7 @@ pub fn inspect(video: &Path, tools: &Tools, cancel: &AtomicBool) -> Result<Media
         container,
         tracks,
         chapters,
+        ..
     } = identify(&video, tools, cancel)?;
     let duration_ms = match container["properties"]["duration"]
         .as_i64()
@@ -1130,6 +1151,26 @@ mod tests {
         assert!(parse_srt("1\n00:75:00,000 --> 01:30:01,000\n안녕\n").is_err());
         assert!(parse_srt("1\n00:00:00,000 --> 00:00:01,000\n\n").is_err());
         assert!(parse_srt("1\n00:00:00,000 --> 00:00:01,000\nHi\0there\n").is_err());
+    }
+
+    #[test]
+    fn unreadable_videos_are_explained_without_tool_output() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let video = dir.path().join("bad.mkv");
+        for (bytes, expected) in [
+            (&b""[..], "인식할 수 없습니다"),
+            (b"not a video", "인식할 수 없습니다"),
+            // An EBML header cut off after its size.
+            (b"\x1a\x45\xdf\xa3\xa3", "읽을 수 없습니다"),
+        ] {
+            fs::write(&video, bytes)?;
+            let error = inspect(&video, &Tools::default(), &AtomicBool::new(false))
+                .expect_err("a damaged video must be rejected");
+            let text = format!("{error:#}");
+            assert!(text.contains(expected), "{text}");
+            assert!(!text.contains(['{', '`', '\n']), "{text}");
+        }
+        Ok(())
     }
 
     #[test]
