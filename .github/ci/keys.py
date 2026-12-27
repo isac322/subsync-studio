@@ -30,8 +30,8 @@ external = [package for package in lock["package"] if "source" in package]
 
 crates = digest(manifest, external)
 rust = digest(files("rust-toolchain.toml"))
-system = digest(files(".github/ci/packages.txt", ".github/ci/linux.sh"))
-flake = digest(files("flake.lock", "flake.nix", "nix/*.nix", ".github/ci/nix.sh"))
+system = digest(files(".github/ci/packages.txt", ".github/ci/install.sh"))
+flake = digest(files("flake.lock", "flake.nix", "nix/*.nix"))
 
 print(f"base=base-{system}-{rust}")
 print(f"base_near=base-{system}-")

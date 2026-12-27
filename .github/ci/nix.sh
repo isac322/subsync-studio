@@ -37,6 +37,8 @@ case $1 in
     sudo systemctl stop 'nix-daemon*' 'determinate-nixd*' 2>/dev/null || true
     run build --out-link /nix/var/ci/inputs "path:$PWD#checks.x86_64-linux.default.inputDerivation"
     run store gc
+    # Evaluating fetches the flake inputs again, this time into the snapshot.
+    run eval --raw "path:$PWD#checks.x86_64-linux.default.drvPath"
     mkdir -p "$(dirname "$image")"
     sudo mksquashfs /nix "$image" -noappend -quiet -no-progress -comp zstd -Xcompression-level 6
     sudo chown "$USER" "$image"
