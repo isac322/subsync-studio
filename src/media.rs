@@ -831,8 +831,12 @@ pub fn merge(
     cancelled(cancel)?;
     progress(0.95, "내장 자막 내용과 시간 확인 중");
     // The index cannot reveal blocks it omits, so the muxer's own frame count must agree too.
-    let complete = text_property(new, "tag_number_of_frames").and_then(|count| count.parse().ok())
-        == Some(cues.len());
+    let complete = match text_property(new, "tag_number_of_frames") {
+        Some(count) => count.parse().ok(),
+        None => new["properties"]["uid"]
+            .as_u64()
+            .and_then(|uid| crate::index::frame_count(&result, uid)),
+    } == Some(cues.len());
     let verified = complete
         && new["properties"]["number"]
             .as_u64()
@@ -1052,6 +1056,9 @@ mod tests {
         let result = inspect(&output, &tools, &cancel)?;
         assert_eq!(result.tracks.len(), 3);
         assert_eq!(result.tracks[2]["properties"]["track_name"], meta.name);
+        let uid = result.tracks[2]["properties"]["uid"].as_u64().unwrap();
+        assert_eq!(crate::index::frame_count(&output, uid), Some(cues.len()));
+        assert_eq!(crate::index::frame_count(&output, 0), None);
         assert_eq!(
             extract(
                 &output,

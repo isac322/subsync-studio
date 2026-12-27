@@ -8,6 +8,7 @@ const SEGMENT: u32 = 0x18538067;
 const SEEK_HEAD: u32 = 0x114d9b74;
 const INFO: u32 = 0x1549a966;
 const CUES: u32 = 0x1c53bb6b;
+const TAGS: u32 = 0x1254c367;
 const CLUSTER: u32 = 0x1f43b675;
 const VOID: u32 = 0xec;
 const CRC32: u32 = 0xbf;
@@ -108,6 +109,11 @@ fn indexed_starts(file: &mut (impl Read + Seek), len: u64, track: u64) -> Option
 }
 
 fn read_index(file: &mut (impl Read + Seek), len: u64) -> Option<Index> {
+    let segment = read_segment(file, len)?;
+    segment_index(file, segment)
+}
+
+fn read_segment(file: &mut (impl Read + Seek), len: u64) -> Option<Element> {
     let mut ebml = read_at(file, 0, len, false)?;
     if ebml.id != EBML {
         return None;
@@ -127,7 +133,7 @@ fn read_index(file: &mut (impl Read + Seek), len: u64) -> Option<Index> {
     for _ in 0..HEADER_LIMIT {
         ebml = read_at(file, ebml.end, len, true)?;
         match ebml.id {
-            SEGMENT => return segment_index(file, ebml),
+            SEGMENT => return Some(ebml),
             VOID | CRC32 => (),
             _ => return None,
         }
@@ -173,6 +179,7 @@ fn segment_index(file: &mut (impl Read + Seek), segment: Element) -> Option<Inde
 
 #[derive(Default)]
 struct SeekTargets {
+    tags: Option<u64>,
     info: Option<u64>,
     cues: Option<u64>,
     second_head: Option<u64>,
@@ -206,6 +213,7 @@ impl SeekTargets {
                 return None;
             }
             match target? {
+                TAGS => set(&mut self.tags, position)?,
                 INFO => set(&mut self.info, position)?,
                 CUES => set(&mut self.cues, position)?,
                 SEEK_HEAD => set(&mut self.second_head, position)?,
@@ -214,6 +222,71 @@ impl SeekTargets {
         }
         Some(())
     }
+}
+
+/// Older mkvmerge versions write statistics but omit them from JSON identification.
+/// Read the muxer's independent count, never the number of index entries.
+pub fn frame_count(video: &Path, uid: u64) -> Option<usize> {
+    let mut file = File::open(video).ok()?;
+    let len = file.metadata().ok()?.len();
+    let segment = read_segment(&mut file, len)?;
+    let head = leading_element(&mut file, segment, SEEK_HEAD)?;
+    let mut targets = SeekTargets::default();
+    targets.read(&body(&mut file, head, METADATA_LIMIT)?, segment)?;
+    let tags = read_at(&mut file, targets.tags?, segment.end, false)?;
+    if tags.id != TAGS || uid == 0 {
+        return None;
+    }
+    track_count(&body(&mut file, tags, METADATA_LIMIT)?, uid)
+}
+
+fn track_count(mut tags: &[u8], uid: u64) -> Option<usize> {
+    let mut count = None;
+    while !tags.is_empty() {
+        let (id, mut tag) = next(&mut tags)?;
+        if id != 0x7373 {
+            continue;
+        }
+        let mut track = None;
+        let mut frames = None;
+        while !tag.is_empty() {
+            let (id, mut fields) = next(&mut tag)?;
+            match id {
+                0x63c0 => {
+                    while !fields.is_empty() {
+                        let (field, value) = next(&mut fields)?;
+                        if field == 0x63c5 {
+                            set(&mut track, uint(value)?)?;
+                        }
+                    }
+                }
+                0x67c8 => {
+                    let (mut name, mut text) = (None, None);
+                    while !fields.is_empty() {
+                        let (field, value) = next(&mut fields)?;
+                        match field {
+                            0x45a3 => set(&mut name, value)?,
+                            0x4487 => set(&mut text, value)?,
+                            _ => (),
+                        }
+                    }
+                    if name == Some(b"NUMBER_OF_FRAMES".as_slice()) {
+                        set(
+                            &mut frames,
+                            std::str::from_utf8(text?).ok()?.parse::<usize>().ok()?,
+                        )?;
+                    }
+                }
+                _ => (),
+            }
+        }
+        if track == Some(uid)
+            && let Some(n) = frames
+        {
+            set(&mut count, n)?;
+        }
+    }
+    count
 }
 
 fn timestamp_scale(mut fields: &[u8]) -> Option<u64> {

@@ -932,7 +932,14 @@ mod tests {
     }
 
     fn frame_at(player: &mut Player, position: f64, subtitle: bool) -> Result<Frame> {
-        let deadline = Instant::now() + Duration::from_secs(4);
+        // Hardware decoder initialization can exceed four seconds on a busy GPU.
+        // Subsequent seeks still use the normal frame deadline.
+        let timeout = if player.decoder() == DECODER_PENDING {
+            15
+        } else {
+            4
+        };
+        let deadline = Instant::now() + Duration::from_secs(timeout);
         while Instant::now() < deadline {
             if let Some(frame) = player.tick()? {
                 let pixels = &frame.0;
