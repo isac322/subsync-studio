@@ -1,0 +1,37 @@
+name: Nix
+description: Mount a Nix store with the build inputs and compiled dependencies
+inputs:
+  fresh:
+    description: Ignore snapshots of other versions, so that nothing piles up in the next one
+    default: 'false'
+outputs:
+  hit:
+    description: Whether the snapshot matches exactly
+    value: ${{ steps.store.outputs.cache-hit }}
+  key:
+    description: Key for the snapshot
+    value: ${{ steps.keys.outputs.nix }}
+runs:
+  using: composite
+  steps:
+    - id: keys
+      shell: bash
+      run: python3 .github/ci/keys.py >> "$GITHUB_OUTPUT"
+    # Mounting an image from disk first waits until it is written there.
+    - shell: bash
+      run: |
+        mkdir -p ~/snapshots
+        sudo mount -t tmpfs -o "uid=$(id -u)" tmpfs ~/snapshots
+    - id: store
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: ~/snapshots/nix.sqfs
+        key: ${{ steps.keys.outputs.nix }}
+        restore-keys: |
+          ${{ inputs.fresh != 'true' && steps.keys.outputs.nix_near || '' }}
+          ${{ inputs.fresh != 'true' && steps.keys.outputs.nix_far || '' }}
+    - if: steps.store.outputs.cache-matched-key != ''
+      shell: bash
+      run: .github/ci/nix.sh mount
+    - if: steps.store.outputs.cache-matched-key == ''
+      uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa
