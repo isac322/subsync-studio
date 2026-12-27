@@ -1,6 +1,6 @@
 [package]
 name = "subsync-studio"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.101"
 description = "Synchronize SRT subtitles with MKV audio and preview the result"
