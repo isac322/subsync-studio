@@ -41,7 +41,6 @@ case $1 in
     run store gc
     # Evaluating fetches the flake inputs again, this time into the snapshot.
     run eval --raw "path:$PWD#checks.x86_64-linux.default.drvPath"
-    sudo du -xsm /nix/store/* | sort -rn | head -25; sudo du -xsm /nix/var/*
     mkdir -p "$(dirname "$image")"
     sudo mksquashfs /nix "$image" -noappend -quiet -no-progress -comp zstd -Xcompression-level 12
     sudo chown "$USER" "$image"
