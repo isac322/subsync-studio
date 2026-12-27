@@ -19,7 +19,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/linux
         with:
-          profile: dev
+          dependencies: check
       - name: Validate sources and desktop metadata
         run: |
           .github/ci/linux.sh run bash -euxc '
@@ -29,8 +29,6 @@ jobs:
             appstreamcli validate --no-net packaging/linux/*.xml
             cargo clippy --locked --all-targets -- -D warnings
           '
-      - name: Run integration tests with the unoptimized app
-        run: .github/ci/linux.sh run cargo test --locked --profile dev --test '*' -- --include-ignored
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -40,7 +38,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/linux
         with:
-          profile: dev
+          dependencies: dev
       - name: Run unit tests with real media tools
         run: .github/ci/linux.sh run cargo test --locked --bins -- --include-ignored
   package:
@@ -53,14 +51,18 @@ jobs:
       - id: linux
         uses: ./.github/actions/linux
         with:
-          profile: auto
+          dependencies: auto
       - name: Build and inspect the packages
         env:
-          PROFILE: ${{ steps.linux.outputs.profile }}
+          PROFILE: ${{ steps.linux.outputs.dependencies }}
         run: .github/ci/linux.sh run scripts/dist.sh "$PROFILE"
+      - name: Run integration tests with the same build
+        env:
+          PROFILE: ${{ steps.linux.outputs.dependencies }}
+        run: .github/ci/linux.sh run cargo test --locked --profile "$PROFILE" --test '*' -- --include-ignored
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: linux-x86_64-${{ steps.linux.outputs.profile }}
+          name: linux-x86_64-${{ steps.linux.outputs.dependencies }}
           path: dist/*
           compression-level: 0
           if-no-files-found: error
@@ -74,5 +76,7 @@ jobs:
       - uses: ./.github/actions/nix
       - name: Build and start the flake package
         run: |
+          # The check leaves out the media tools, so at least resolve them.
+          .github/ci/nix.sh run eval --raw "path:$PWD#subsync-studio.drvPath"
           .github/ci/nix.sh run build -L "path:$PWD#checks.x86_64-linux.default" --out-link /nix/var/ci/result
           /nix/var/ci/result/bin/subsync-studio --version

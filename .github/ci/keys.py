@@ -35,10 +35,10 @@ flake = digest(files("flake.lock", "flake.nix", "nix/*.nix"))
 
 print(f"base=base-{system}-{rust}")
 print(f"base_near=base-{system}-")
-for profile in ("dev", "release"):
-    print(f"{profile}={profile}-{rust}-{system}-{crates}")
-    print(f"{profile}_near={profile}-{rust}-{system}-")
-    print(f"{profile}_far={profile}-{rust}-")
+for name in ("check", "dev", "release"):
+    print(f"{name}={name}-{rust}-{system}-{crates}")
+    print(f"{name}_near={name}-{rust}-{system}-")
+    print(f"{name}_far={name}-{rust}-")
 print(f"nix=nix-{rust}-{flake}-{crates}")
 print(f"nix_near=nix-{rust}-{flake}-")
 print(f"nix_far=nix-{rust}-")

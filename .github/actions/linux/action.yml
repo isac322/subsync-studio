@@ -1,16 +1,18 @@
 name: Linux build root
-description: Mount Ubuntu with the build tools and the compiled dependencies of one profile
+description: Mount Ubuntu with the build tools and compiled dependencies
 inputs:
-  profile:
-    description: dev, release, or auto for release only when its dependencies are cached
+  dependencies:
+    description: >-
+      check for metadata only, dev or release for one profile, or auto for
+      release when that is cached and dev otherwise
     required: true
   fresh:
     description: Ignore snapshots of other versions, so that nothing piles up in the next one
     default: 'false'
 outputs:
-  profile:
-    description: The profile whose dependencies are mounted
-    value: ${{ steps.profile.outputs.name }}
+  dependencies:
+    description: The dependencies that are mounted
+    value: ${{ steps.chosen.outputs.name }}
   base-hit:
     description: Whether the snapshot of the tools matches exactly
     value: ${{ steps.base.outputs.cache-hit }}
@@ -22,7 +24,7 @@ outputs:
     value: ${{ steps.keys.outputs.base }}
   deps-key:
     description: Key for the snapshot of the dependencies
-    value: ${{ steps.keys.outputs[steps.profile.outputs.name] }}
+    value: ${{ steps.keys.outputs[steps.chosen.outputs.name] }}
 runs:
   using: composite
   steps:
@@ -30,17 +32,17 @@ runs:
       shell: bash
       run: python3 .github/ci/keys.py >> "$GITHUB_OUTPUT"
     - id: ready
-      if: inputs.profile == 'auto'
+      if: inputs.dependencies == 'auto'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
       with:
         path: ~/snapshots/release.sqfs
         key: ${{ steps.keys.outputs.release }}
         lookup-only: true
-    - id: profile
+    - id: chosen
       shell: bash
       env:
-        PROFILE: ${{ inputs.profile != 'auto' && inputs.profile || steps.ready.outputs.cache-hit == 'true' && 'release' || 'dev' }}
-      run: echo "name=$PROFILE" >> "$GITHUB_OUTPUT"
+        NAME: ${{ inputs.dependencies != 'auto' && inputs.dependencies || steps.ready.outputs.cache-hit == 'true' && 'release' || 'dev' }}
+      run: echo "name=$NAME" >> "$GITHUB_OUTPUT"
     # Mounting an image from disk first waits until it is written there.
     - shell: bash
       run: |
@@ -55,15 +57,15 @@ runs:
     - id: deps
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
       with:
-        path: ~/snapshots/${{ steps.profile.outputs.name }}.sqfs
-        key: ${{ steps.keys.outputs[steps.profile.outputs.name] }}
+        path: ~/snapshots/${{ steps.chosen.outputs.name }}.sqfs
+        key: ${{ steps.keys.outputs[steps.chosen.outputs.name] }}
         restore-keys: |
-          ${{ inputs.fresh != 'true' && steps.keys.outputs[format('{0}_near', steps.profile.outputs.name)] || '' }}
-          ${{ inputs.fresh != 'true' && steps.keys.outputs[format('{0}_far', steps.profile.outputs.name)] || '' }}
+          ${{ inputs.fresh != 'true' && steps.keys.outputs[format('{0}_near', steps.chosen.outputs.name)] || '' }}
+          ${{ inputs.fresh != 'true' && steps.keys.outputs[format('{0}_far', steps.chosen.outputs.name)] || '' }}
     - shell: bash
       env:
-        PROFILE: ${{ steps.profile.outputs.name }}
-      run: .github/ci/linux.sh mount "$PROFILE"
+        NAME: ${{ steps.chosen.outputs.name }}
+      run: .github/ci/linux.sh mount "$NAME"
     - if: steps.base.outputs.cache-hit != 'true'
       shell: bash
       run: .github/ci/linux.sh provision

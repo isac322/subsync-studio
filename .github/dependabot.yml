@@ -25,6 +25,9 @@ updates:
   - package-ecosystem: nix
     directory: /
     patterns: ['*']
+    # The channel only moves to revisions that passed its own tests.
+    cooldown:
+      default-days: 0
     multi-ecosystem-group: dependencies
   - package-ecosystem: github-actions
     directories: [/, /.github/actions/*]
