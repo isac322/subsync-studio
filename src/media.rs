@@ -831,22 +831,29 @@ pub fn merge(
     );
     cancelled(cancel)?;
     progress(0.95, "내장 자막 내용과 시간 확인 중");
-    let actual = extract(
-        &result,
-        track_id(new)?,
-        &folder.path().join("verify.srt"),
-        tools,
-        cancel,
-        |f| progress(0.95 + f * 0.04, "내장 자막 내용과 시간 확인 중"),
-    )?;
-    ensure!(
-        cues.len() == actual.len()
-            && cues
-                .iter()
-                .zip(&actual)
-                .all(|(a, b)| { a.start == b.start && a.end == b.end && a.text == b.text }),
-        "내장한 자막의 내용이나 표시 시간이 달라졌습니다."
-    );
+    // The index cannot reveal blocks it omits, so the muxer's own frame count must agree too.
+    let complete = text_property(new, "tag_number_of_frames").and_then(|count| count.parse().ok())
+        == Some(cues.len());
+    let verified = complete
+        && new["properties"]["number"]
+            .as_u64()
+            .and_then(|number| crate::index::subtitles(&result, number))
+            .is_some_and(|actual| actual == cues);
+    if !verified {
+        // Extraction scans the whole file but settles anything the index leaves in doubt.
+        let actual = extract(
+            &result,
+            track_id(new)?,
+            &folder.path().join("verify.srt"),
+            tools,
+            cancel,
+            |f| progress(0.95 + f * 0.04, "내장 자막 내용과 시간 확인 중"),
+        )?;
+        ensure!(
+            actual == cues,
+            "내장한 자막의 내용이나 표시 시간이 달라졌습니다."
+        );
+    }
     cancelled(cancel)?;
     publish(result, &output)?;
     progress(1.0, "합치기 완료");
@@ -947,11 +954,16 @@ mod tests {
             &cancel,
         )?;
         let media = inspect(&video, &tools, &cancel)?;
-        let cues = vec![Cue {
-            start: 250,
-            end: 1250,
-            text: "<i>보정한 자막</i>\n두 번째 줄".into(),
-        }];
+        let cue = |start, end, text: &str| Cue {
+            start,
+            end,
+            text: text.into(),
+        };
+        let cues = vec![
+            cue(250, 1250, "<i>보정한 자막</i>\n두 번째 줄"),
+            cue(250, 1900, "같은 시작"),
+            cue(2001, 2999, "끝"),
+        ];
         let meta = Metadata {
             language: "kor".into(),
             name: "한국어 · 전체".into(),
@@ -959,18 +971,81 @@ mod tests {
             forced: true,
             sdh: true,
         };
-        merge(
-            &video,
-            &output,
-            &media,
-            &cues,
-            &meta,
-            &tools,
-            Task {
-                progress: &|_, _| {},
-                cancel: &cancel,
-            },
-        )?;
+        let save = |output: &Path, tools: &Tools| {
+            merge(
+                &video,
+                output,
+                &media,
+                &cues,
+                &meta,
+                tools,
+                Task {
+                    progress: &|_, _| {},
+                    cancel: &cancel,
+                },
+            )
+        };
+        // The index alone must be enough to verify an ordinary result.
+        let index_only = Tools {
+            mkvextract: dir
+                .path()
+                .join("no-mkvextract")
+                .to_string_lossy()
+                .into_owned(),
+            ..Tools::default()
+        };
+        save(&output, &index_only)?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let muxer = |name: &str, script: &str| -> Result<String> {
+                let path = dir.path().join(name);
+                fs::write(
+                    &path,
+                    format!("#!/bin/sh\nif [ \"$1\" != -J ]; then\n{script}\nfi\nexec mkvmerge \"$@\"\n"),
+                )?;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+                Ok(path.to_string_lossy().into_owned())
+            };
+            let unindexed = muxer("unindexed", "set -- \"$@\" --no-cues")?;
+            let fallback = dir.path().join("색인 없음.mkv");
+            assert!(save(
+                &fallback,
+                &Tools {
+                    mkvmerge: unindexed.clone(),
+                    ..index_only.clone()
+                }
+            )
+            .is_err());
+            assert!(!fallback.exists());
+            save(
+                &fallback,
+                &Tools {
+                    mkvmerge: unindexed,
+                    ..Tools::default()
+                },
+            )?;
+
+            for (name, edit) in [
+                ("text", "s/끝/끗/"),
+                ("start", "s/00:00:02,001/00:00:02,002/"),
+                ("end", "s/00:00:01,900/00:00:01,901/"),
+            ] {
+                let script = format!("for srt; do :; done\nsed -i '{edit}' \"$srt\"");
+                let output = dir.path().join(format!("{name}.mkv"));
+                let error = save(
+                    &output,
+                    &Tools {
+                        mkvmerge: muxer(name, &script)?,
+                        ..Tools::default()
+                    },
+                )
+                .unwrap_err();
+                assert!(error.to_string().contains("달라졌습니다"), "{error:#}");
+                assert!(!output.exists());
+            }
+        }
         let result = inspect(&output, &tools, &cancel)?;
         assert_eq!(result.tracks.len(), 3);
         assert_eq!(result.tracks[2]["properties"]["track_name"], meta.name);
