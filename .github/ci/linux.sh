@@ -70,7 +70,7 @@ case $1 in
       curl -fsSL --retry 3 --proto '=https' https://sh.rustup.rs |
         CARGO_HOME=/opt/rustup sh -s -- -y --no-modify-path --default-toolchain none
     fi
-    rustup toolchain install
+    rustup toolchain install --no-self-update
     rustc --version
     ;;
   run)
