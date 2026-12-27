@@ -48,8 +48,8 @@
         # compares times, so the sources must look newer than its contents and
         # the vendored crates older.
         postPatch = ''
-          if [ -d /cargo-target ]; then
-            ln -s /cargo-target target
+          if [ -d "$NIX_BUILD_TOP/cargo-target" ]; then
+            ln -s "$NIX_BUILD_TOP/cargo-target" target
             find . -type f -exec touch {} +
             find "$cargoDepsCopy" -exec touch --no-dereference --date=@1 {} +
           fi

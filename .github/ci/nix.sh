@@ -14,7 +14,7 @@ build-users-group =
 max-jobs = 16
 http-connections = 128
 max-substitution-jobs = 128
-extra-sandbox-paths = /cargo-target=$target
+extra-sandbox-paths = /build/cargo-target=$target
 flake-registry =
 warn-dirty = false" \
     /nix/var/nix/profiles/default/bin/nix "$@"
