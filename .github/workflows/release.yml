@@ -1,0 +1,48 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  actions: write
+  contents: write
+concurrency:
+  group: release
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Require the version of this tag
+        run: |
+          version=$(python3 -c 'import tomllib;print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
+          test "$GITHUB_REF_NAME" = "v$version"
+      - uses: ./.github/actions/linux
+        with:
+          profile: release
+      - name: Build and inspect the packages
+        run: .github/ci/linux.sh run scripts/dist.sh
+      - name: Require passing CI on main for this commit
+        run: |
+          for _ in {1..90}; do
+            result=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&branch=main&event=push" \
+              --jq '.workflow_runs[0] | .conclusion // .status // "missing"')
+            echo "CI on main: $result"
+            case $result in
+              success) exit 0 ;;
+              failure | cancelled | timed_out | startup_failure | action_required) exit 1 ;;
+            esac
+            sleep 10
+          done
+          exit 1
+      - name: Publish the release
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "Subsync Studio ${GITHUB_REF_NAME#v}" --generate-notes
+      - name: Start AUR publishing
+        run: gh workflow run aur.yml --ref main -f tag="$GITHUB_REF_NAME" -f publish=true

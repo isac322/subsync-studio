@@ -49,12 +49,16 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --release -- --include-ignored
 ```
 
-The media tests generate their own clips with FFmpeg and require libx264, libmpv, MKVToolNix and a system font. `scripts/packages.sh` builds Debian and RPM packages from the release binary using nFPM 2.49.2. The [workflow](.github/workflows/ci.yml) builds Linux packages on Ubuntu 24.04, builds the Nix flake and publishes checksummed artifacts for matching `vX.Y.Z` tags.
+The media tests generate their own clips with FFmpeg and require libx264, libmpv, MKVToolNix and a system font. `scripts/packages.sh` builds Debian and RPM packages from the release binary using nFPM 2.49.2. The [CI workflow](.github/workflows/ci.yml) checks the sources, tests, Linux packages and Nix flake on every change.
+
+CI mounts the build tools and compiled dependencies from snapshots, so a change compiles only what it touches. The [Snapshots workflow](.github/workflows/snapshots.yml) builds them in the background after a dependency or toolchain change on `main`, and twice a week also for the versions Dependabot will propose next. Without a matching snapshot, CI starts from the closest one and takes longer.
+
+To release, set the version in `Cargo.toml`, `Cargo.lock` and the AppStream metadata, merge it and push a matching `vX.Y.Z` tag. The [release workflow](.github/workflows/release.yml) builds the packages, requires passing CI on `main` for the same commit and publishes checksummed artifacts.
 
 ### AUR publishing
-The [Arch package](packaging/aur) lives on `main`. Once Linux and Nix checks pass and GitHub publishes a release, [AUR publishing](.github/workflows/aur.yml) downloads the tagged source, updates the checksum, regenerates `.SRCINFO` with `makepkg` and checks the package with `namcap`. A new version resets `pkgrel` to 1. The workflow commits changes to `main` after tagging so the checksum never refers to an archive containing its own digest.
+The [Arch package](packaging/aur) lives on `main`. Once GitHub publishes a release, [AUR publishing](.github/workflows/aur.yml) downloads the tagged source, updates the checksum, regenerates `.SRCINFO` with `makepkg` and checks the package with `namcap`. A new version resets `pkgrel` to 1. The workflow commits changes to `main` after tagging so the checksum never refers to an archive containing its own digest.
 Only the two package files and their subtree history go to the AUR `master` branch. Divergent history, older versions and checksum changes for an existing version stop publication. The `aur` GitHub environment holds the dedicated `AUR_SSH_PRIVATE_KEY` secret. Its public key must be registered with the AUR maintainer account.
 Install [subsync-studio from the AUR](https://aur.archlinux.org/packages/subsync-studio) with your preferred AUR helper. The package builds from source.
-After a release, CI dispatches the publishing workflow on `main` and waits for it to finish. To retry the entire handoff, run **Actions → Linux CI and release → Run workflow** on `main` with the latest release tag in the AUR field. Leave this field empty for ordinary CI. For a simulation, run **AUR publishing** on `main` with publishing disabled.
+The release workflow starts AUR publishing on `main` but does not wait for it. To retry it, run **Actions → AUR publishing → Run workflow** on `main` with the latest release tag and publishing enabled. Leave publishing disabled for a simulation.
 
 Licensed under [GPL-3.0-or-later](LICENSE). Subsync Studio is independent of the KDE project and other similarly named subtitle applications.
