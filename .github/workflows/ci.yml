@@ -5,16 +5,22 @@ on:
     branches: [main]
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      aur_tag:
+        description: Existing release tag to redeploy to AUR only (leave empty for CI)
+        type: string
+        default: ''
 permissions:
   contents: read
 concurrency:
-  group: linux-${{ github.workflow }}-${{ github.ref }}
+  group: linux-${{ github.workflow }}-${{ github.ref }}-${{ inputs.aur_tag || 'build' }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 env:
   CARGO_TERM_COLOR: always
   CARGO_BUILD_JOBS: 3
 jobs:
   linux:
+    if: ${{ !inputs.aur_tag }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -63,6 +69,7 @@ jobs:
           path: dist/*
           if-no-files-found: error
   nix:
+    if: ${{ !inputs.aur_tag }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -98,8 +105,26 @@ jobs:
           gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "Subsync Studio $version" --generate-notes
   aur:
     needs: release
+    if: >-
+      always() && !cancelled() &&
+      (needs.release.result == 'success' ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.aur_tag != ''))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     permissions:
-      contents: write
-    uses: ./.github/workflows/aur.yml
-    with:
-      tag: ${{ github.ref_name }}
+      actions: write
+      checks: read
+      contents: read
+    steps:
+      - name: Dispatch AUR publishing from main and wait for confirmation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.aur_tag || github.ref_name }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          run=$(gh api --method POST "repos/$GITHUB_REPOSITORY/actions/workflows/aur.yml/dispatches" \
+            -f ref=main -f "inputs[tag]=$TAG" -f 'inputs[publish]=true' \
+            -F return_run_details=true --jq '.workflow_run_id')
+          [[ "$run" =~ ^[0-9]+$ ]]
+          echo "https://github.com/$GITHUB_REPOSITORY/actions/runs/$run"
+          gh run watch "$run" --repo "$GITHUB_REPOSITORY" --exit-status --interval 20
