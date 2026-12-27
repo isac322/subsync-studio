@@ -112,6 +112,7 @@ pub fn analyze(
                     scale,
                     shift_ms,
                     cuts: Vec::new(),
+                    unsure: Vec::new(),
                     residuals,
                 },
                 indexed.is_some(),
@@ -145,7 +146,7 @@ pub fn analyze(
                 let Some(sections) = sections else {
                     return Err(error);
                 };
-                let (cues, cuts) = correct_sections(cues, &sections, media.duration_ms)?;
+                let (cues, cuts, unsure) = correct_sections(cues, &sections, media.duration_ms)?;
                 progress(0.99, "자막 시간 보정 완료");
                 return Ok((
                     Analysis {
@@ -153,6 +154,7 @@ pub fn analyze(
                         scale: 1.0,
                         shift_ms: sections[0].shift,
                         cuts,
+                        unsure,
                         residuals: sections
                             .into_iter()
                             .flat_map(|section| section.residuals)
@@ -171,6 +173,7 @@ pub fn analyze(
             scale,
             shift_ms,
             cuts: Vec::new(),
+            unsure: Vec::new(),
             residuals,
         },
         !reference.is_empty(),
@@ -192,12 +195,11 @@ fn correct_cues(cues: &mut [Cue], scale: f64, shift: i64, duration: i64) -> Resu
     Ok(())
 }
 
+/// Corrected cues, the cuts between them, and the parts of the video whose offset is unsure.
+type Corrected = (Vec<Cue>, Vec<Cut>, Vec<Range<i64>>);
+
 /// Shifts each section by its own offset and removes the cues no section claims.
-fn correct_sections(
-    mut cues: Vec<Cue>,
-    sections: &[Section],
-    duration: i64,
-) -> Result<(Vec<Cue>, Vec<Cut>)> {
+fn correct_sections(mut cues: Vec<Cue>, sections: &[Section], duration: i64) -> Result<Corrected> {
     for section in sections {
         correct_cues(
             &mut cues[section.cues.clone()],
@@ -227,13 +229,18 @@ fn correct_sections(
                 .collect(),
         });
     }
+    let unsure = sections
+        .iter()
+        .filter(|section| !section.clear)
+        .map(|section| cues[section.cues.start].start..cues[section.cues.end - 1].end)
+        .collect();
     let mut index = 0;
     cues.retain(|_| {
         let kept = sections.iter().any(|section| section.cues.contains(&index));
         index += 1;
         kept
     });
-    Ok((cues, cuts))
+    Ok((cues, cuts, unsure))
 }
 
 fn check_cancel(cancel: &AtomicBool) -> Result<()> {
@@ -931,24 +938,28 @@ fn estimate(
     Ok((scale, shift, residuals))
 }
 
+/// The score a cue must lose before leaving it out is better. Dropping a line needs evidence, but
+/// less than a true match provides.
+const DROP_COST: i32 = VOICE_WINDOW as i32 / 4;
+
 struct Section {
     cues: Range<usize>,
     shift: i64,
+    /// Whether its cues match speech nowhere else in the film.
+    clear: bool,
     residuals: Vec<i64>,
 }
 
-/// Places a cut where the video lacks `missing` ms of the subtitles' footage, or has extra footage
-/// if negative. Returns the end of the cues before it and the start of those after it. Cues in
-/// between belong to the missing footage.
+/// Places a cut among the `gap` cues between two runs. The video lacks `missing` ms of the
+/// subtitles' footage there, or has extra footage if negative. Returns the end of the cues before
+/// the cut and the start of those after it. Cues in between belong to the missing footage.
 fn place_cut(
     times: &[i64],
     rise: &[Vec<i8>; 2],
-    cues: Range<usize>,
+    gap: Range<usize>,
     shift: i64,
     missing: i64,
 ) -> (usize, usize) {
-    // Dropping a line needs evidence, but less than a true match provides.
-    const DROP_COST: i32 = VOICE_WINDOW as i32 / 4;
     let score = |time: i64| {
         let frame = time.div_euclid(FRAME_MS);
         usize::try_from(frame).map_or(0, |frame| {
@@ -959,13 +970,19 @@ fn place_cut(
     };
     let before = |cue: usize| score(times[cue] + shift);
     let after = |cue: usize| score(times[cue] + shift - missing);
-    let mut next = cues.start;
-    let mut total: i32 = cues.clone().map(after).sum();
-    let mut best = (i32::MIN, cues.start, cues.start);
-    for end in cues.start + 1..=cues.end {
-        total += before(end - 1);
+    let mut next = gap.start;
+    let mut total: i32 = gap.clone().map(after).sum();
+    let mut best = (i32::MIN, gap.start, gap.end);
+    for end in gap.start..=gap.end {
+        if end > gap.start {
+            total += before(end - 1);
+        }
         // The missing footage starts no earlier than the last cue that is kept.
-        while next < cues.end && (next < end || times[next] <= times[end - 1] + missing) {
+        let resume = times[end - 1] + missing;
+        if times[gap.end] <= resume {
+            break;
+        }
+        while next < gap.end && (next < end || times[next] <= resume) {
             total -= after(next);
             next += 1;
         }
@@ -977,145 +994,220 @@ fn place_cut(
     (best.1, best.2)
 }
 
-/// Fits subtitles made for a different edit: constant offsets that change at a few cuts.
-/// Every section needs clear speech evidence of its own, or the whole fit is rejected.
-fn split_fit(times: &[i64], rise: &[Vec<i8>; 2], cancel: &AtomicBool) -> Option<Vec<Section>> {
-    // A new section must explain this many more perfect cues than staying at the old offset.
+/// Finds the best runs of cues with a constant offset. Cues keep their order in the video, so an
+/// offset can only drop by leaving out the cues it would move past, and no search limit is needed.
+fn ordered_runs(
+    times: &[i64],
+    rise: &[Vec<i8>; 2],
+    cancel: &AtomicBool,
+) -> Option<Vec<(Range<usize>, i64)>> {
+    // A new run must explain this many more perfect cues than staying at the old offset.
     const CUT_PENALTY: i32 = 5 * VOICE_WINDOW as i32;
-    const MIN_CUES: usize = 15;
-    const MIN_SCORE: f64 = 0.3;
-    const MIN_MARGIN: f64 = 0.1;
+    const UNREACHABLE: i32 = i32::MIN / 2;
 
-    // Viterbi search over one offset per cue. `cut` marks where switching offsets paid off.
-    let mut total = vec![0i32; SEARCH_STEPS];
-    let mut row = vec![0i32; SEARCH_STEPS];
-    let mut cut = vec![false; times.len() * SEARCH_STEPS];
-    let mut previous = Vec::with_capacity(times.len());
-    for (time, cut) in times.iter().zip(cut.chunks_mut(SEARCH_STEPS)) {
+    /// The end of a run: its last cue, that cue's position in the video, and its first cue.
+    #[derive(Clone, Copy, Default)]
+    struct Tail {
+        cue: u32,
+        position: u32,
+        first: u32,
+    }
+
+    let grid = |cue: usize| {
+        let frame = times[cue].div_euclid(FRAME_MS);
+        (frame.div_euclid(2), &rise[frame.rem_euclid(2) as usize])
+    };
+    let positions = rise[1].len();
+    // Scores and run starts for the current cue at every position in the video.
+    let mut total: Vec<i32> = grid(0).1[..positions].iter().map(|&x| x.into()).collect();
+    let mut first = vec![0u32; positions];
+    let mut next_total = vec![0; positions];
+    let mut next_first = vec![0; positions];
+    // The best run ending at each position. Adding the drop cost of every cue so far makes scores
+    // from different cues comparable without updating them.
+    let mut ended = vec![(UNREACHABLE, Tail::default()); positions];
+    // For each cue, the ends that beat every earlier position. A new run follows the last of them
+    // before its own position.
+    let mut records: Vec<Vec<Tail>> = vec![Vec::new()];
+    for cue in 1..times.len() {
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
-        row.fill(0);
-        add_scores(std::slice::from_ref(time), rise, &mut row);
-        let best = peak(&total);
-        let switched = total[best] - CUT_PENALTY;
-        previous.push(best);
-        for ((total, score), cut) in total.iter_mut().zip(&row).zip(cut) {
-            *cut = *total < switched;
-            *total = (*total).max(switched) + score;
+        let (row, lane) = grid(cue);
+        let step = usize::try_from(row - grid(cue - 1).0).ok()?;
+        let credit = DROP_COST * cue as i32;
+        let mut best = UNREACHABLE;
+        let mut record = Vec::new();
+        for position in 0..positions {
+            let (mut score, mut start) = if position >= step {
+                (total[position - step], first[position - step])
+            } else {
+                (UNREACHABLE, 0)
+            };
+            let switched = best - credit - CUT_PENALTY;
+            if switched > score {
+                (score, start) = (switched, cue as u32);
+            }
+            next_total[position] = (score + i32::from(lane[position])).max(UNREACHABLE);
+            next_first[position] = start;
+
+            let end = &mut ended[position];
+            if total[position] + credit > end.0 {
+                *end = (
+                    total[position] + credit,
+                    Tail {
+                        cue: cue as u32 - 1,
+                        position: position as u32,
+                        first: first[position],
+                    },
+                );
+            }
+            if end.0 > best {
+                best = end.0;
+                record.push(end.1);
+            }
         }
+        std::mem::swap(&mut total, &mut next_total);
+        std::mem::swap(&mut first, &mut next_first);
+        records.push(record);
     }
-    let mut sections = Vec::new();
-    let mut step = peak(&total);
-    let mut end = times.len();
-    for cue in (0..times.len()).rev() {
-        if cue == 0 || cut[cue * SEARCH_STEPS + step] {
-            sections.push((cue..end, offset(step)));
-            end = cue;
-            step = previous[cue];
-        }
-    }
-    if sections.len() < 2 {
-        return None;
-    }
-    sections.reverse();
-    let scores = |run: &[i64]| {
-        let mut scores = vec![0i32; SEARCH_STEPS];
-        add_scores(run, rise, &mut scores);
-        scores
+
+    let position = peak(&total);
+    let mut tail = Tail {
+        cue: times.len() as u32 - 1,
+        position: position as u32,
+        first: *first.get(position)?,
     };
-    // Reports whether speech supports an offset, and whether it rules out every other one.
-    let evidence = |cues: &Range<usize>, shift: i64| {
-        let all = scores(&times[cues.clone()]);
-        let best = ((shift + SEARCH_MS) / STEP_MS) as usize;
-        let other = all
+    let mut runs = Vec::new();
+    loop {
+        let (start, end) = (tail.first as usize, tail.cue as usize);
+        let row = i64::from(tail.position) - grid(end).0;
+        runs.push((start..end + 1, row * STEP_MS));
+        if start == 0 {
+            break;
+        }
+        let position = grid(start).0 + row;
+        let earlier = records[start].partition_point(|end| i64::from(end.position) < position);
+        tail = records[start][earlier.checked_sub(1)?];
+    }
+    runs.reverse();
+    Some(runs)
+}
+
+/// Fits subtitles made for a different edit: constant offsets that change at a few cuts.
+/// Most cues must be in sections that match speech nowhere else in the film. Unrelated subtitles
+/// have almost none. The other sections are kept as the best fit but marked as unsure.
+fn split_fit(times: &[i64], rise: &[Vec<i8>; 2], cancel: &AtomicBool) -> Option<Vec<Section>> {
+    // Runs shorter than this can be chance matches or be split between their neighbors.
+    const SHORT_CUES: usize = 15;
+    const DETOUR_CUES: usize = 60;
+    let duration = rise[1].len() as i64 * STEP_MS;
+
+    // Whether speech supports an offset and rules out every other one in the range.
+    let clear = |cues: &Range<usize>, shift: i64, shifts: Range<i64>| {
+        let low = shift - (shift - shifts.start).max(0) / STEP_MS * STEP_MS;
+        let mut scores = vec![0i32; ((shifts.end.max(shift) - low) / STEP_MS + 1) as usize];
+        add_scores_from(&times[cues.clone()], rise, low, &mut scores);
+        let best = ((shift - low) / STEP_MS) as usize;
+        let other = scores
             .iter()
             .enumerate()
             .filter(|(step, _)| step.abs_diff(best) > (500 / STEP_MS) as usize)
             .map(|(_, &score)| score)
             .fold(0, i32::max);
+        // Chance scores, and the gaps between the best of them, shrink with the square root of the
+        // cue count. A true match keeps its score, so long sections need a smaller lead.
         let perfect = (cues.len() * VOICE_WINDOW) as f64;
-        let supported = f64::from(all[best]) >= MIN_SCORE * perfect && shift.abs() < 59_800;
-        let clear = supported
-            && cues.len() >= MIN_CUES
-            && f64::from(all[best] - other) >= MIN_MARGIN * perfect;
-        (supported, clear)
+        let lead = 0.7 / (cues.len() as f64).sqrt();
+        f64::from(scores[best]) >= 0.15 * perfect
+            && f64::from(scores[best] - other) >= lead * perfect
     };
-    // Short sections can be ambiguous alone, so judge them by the clear ones around them.
-    let mut kept: Vec<(Range<usize>, i64, bool)> = Vec::with_capacity(sections.len());
-    let mut unclear = Vec::new();
-    for (cues, shift) in sections {
-        let (supported, clear) = evidence(&cues, shift);
-        if !clear {
-            unclear.push((cues, shift, supported));
-            continue;
+    let anywhere = |cues: &Range<usize>| -times[cues.end - 1]..duration - times[cues.start];
+
+    let mut runs: Vec<_> = ordered_runs(times, rise, cancel)?
+        .into_iter()
+        .map(|(cues, shift)| {
+            let anchor = clear(&cues, shift, anywhere(&cues));
+            (cues, shift, anchor)
+        })
+        .collect();
+    // No edit adds footage and soon after removes exactly as much. Such a run is a chance match.
+    let mut index = 1;
+    while index + 1 < runs.len() {
+        let (before, after) = (runs[index - 1].1, runs[index + 1].1);
+        if runs[index].0.len() < DETOUR_CUES
+            && (before - after).abs() <= MAX_RESIDUAL_MS
+            && (before - runs[index].1).abs() > MAX_RESIDUAL_MS
+        {
+            runs.remove(index);
+        } else {
+            index += 1;
         }
-        let Some((before, previous, _)) = kept.last_mut() else {
-            if !unclear.is_empty() {
-                return None;
-            }
-            kept.push((cues, shift, true));
-            continue;
-        };
-        // Added footage only pushes cues later, one cut at a time.
-        let mut last = *previous;
-        let stepwise = unclear.iter().all(|(_, step, supported)| {
-            let later = *step > last;
-            last = *step;
-            *supported && later
-        }) && last < shift;
-        if stepwise {
-            kept.extend(
-                unclear
-                    .drain(..)
-                    .map(|(cues, step, _): (_, _, bool)| (cues, step, false)),
-            );
-            kept.push((cues, shift, true));
-            continue;
-        }
-        // Otherwise a few cues matched unrelated speech. They belong to a neighbor, or to a scene
-        // the video lacks. Too many of them would mean the neighbors do not explain the film.
-        let missing = *previous - shift;
-        let ambiguous: usize = unclear.drain(..).map(|(cues, _, _)| cues.len()).sum();
-        if missing <= 0 && ambiguous >= MIN_CUES {
-            return None;
-        }
-        if missing == 0 {
-            before.end = cues.end;
-            continue;
-        }
-        let (end, start) = place_cut(times, rise, before.start..cues.end, *previous, missing);
-        before.end = end;
-        kept.push((start..cues.end, shift, true));
     }
-    if !unclear.is_empty() || kept.len() < 2 {
+    let anchored: usize = runs
+        .iter()
+        .filter(|(_, _, anchor)| *anchor)
+        .map(|(cues, _, _)| cues.len())
+        .sum();
+    if anchored * 2 < times.len() {
         return None;
     }
+
+    let mut kept: Vec<(Range<usize>, i64, bool)> = Vec::with_capacity(runs.len());
+    for (index, (cues, shift, anchor)) in runs.iter().enumerate() {
+        // The neighbors can claim a few cues, or leave out those of a missing scene.
+        let inside = index > 0 && index + 1 < runs.len();
+        if !anchor && inside && (cues.len() < SHORT_CUES || runs[index + 1].1 < runs[index - 1].1) {
+            let low = runs[..index].iter().rfind(|(_, _, anchor)| *anchor);
+            let low = low.map_or(0, |(cues, shift, _)| times[cues.end - 1] + shift);
+            let high = runs[index + 1..].iter().find(|(_, _, anchor)| *anchor);
+            let high = high.map_or(duration, |(cues, shift, _)| times[cues.start] + shift);
+            let between = low - times[cues.start]..high - times[cues.end - 1];
+            if !clear(cues, *shift, between) {
+                continue;
+            }
+        }
+        let Some((before, previous, clear)) = kept.last_mut() else {
+            kept.push((cues.clone(), *shift, *anchor));
+            continue;
+        };
+        if shift == previous {
+            before.end = cues.end;
+            *clear &= *anchor;
+            continue;
+        }
+        let missing = *previous - shift;
+        let (end, start) = place_cut(times, rise, before.end..cues.start, *previous, missing);
+        before.end = end;
+        kept.push((start..cues.end, *shift, *anchor));
+    }
+    // A single nearby offset was already rejected by the stricter whole-film fit.
+    if matches!(kept[..], [(_, shift, _)] if shift.abs() <= SEARCH_MS) {
+        return None;
+    }
+
     kept.into_iter()
         .map(|(cues, shift, clear)| {
-            if !clear {
-                return Some(Section {
-                    cues,
-                    shift,
-                    residuals: vec![0],
-                });
-            }
-            // Moving a cut may have changed which cues support this section.
-            if !evidence(&cues, shift).1 {
-                return None;
-            }
-            let run = &times[cues.clone()];
             // Long sections must hold the same offset throughout.
-            let residuals: Vec<_> = run
-                .chunks(run.len().div_ceil((run.len() / 100).max(1)))
-                .map(|part| offset(peak(&scores(part))) - shift)
-                .collect();
+            let run = &times[cues.clone()];
+            let residuals: Vec<_> = if clear {
+                run.chunks(run.len().div_ceil((run.len() / 200).max(1)))
+                    .map(|part| {
+                        let mut scores = vec![0i32; SEARCH_STEPS];
+                        add_scores_from(part, rise, shift - SEARCH_MS, &mut scores);
+                        offset(peak(&scores))
+                    })
+                    .collect()
+            } else {
+                vec![0]
+            };
             residuals
                 .iter()
                 .all(|residual| residual.abs() <= MAX_RESIDUAL_MS)
                 .then_some(Section {
                     cues,
                     shift,
+                    clear,
                     residuals,
                 })
         })
@@ -1198,14 +1290,20 @@ fn offset(step: usize) -> i64 {
 
 /// Adds the speech rise after each cue at every offset in the search range.
 fn add_scores(times: &[i64], rise: &[Vec<i8>; 2], scores: &mut [i32]) {
+    add_scores_from(times, rise, -SEARCH_MS, scores);
+}
+
+/// Adds the speech rise after each cue at offsets from `shift` up, one step per score.
+fn add_scores_from(times: &[i64], rise: &[Vec<i8>; 2], shift: i64, scores: &mut [i32]) {
     const FRAME_STEP: i64 = STEP_MS / FRAME_MS;
     const _: () = assert!(FRAME_STEP == 2);
+    let steps = scores.len() as i64;
     for &time in times {
-        let first = time.div_euclid(FRAME_MS) - SEARCH_MS / FRAME_MS;
+        let first = (time + shift).div_euclid(FRAME_MS);
         let lane = &rise[first.rem_euclid(FRAME_STEP) as usize];
         let first = first.div_euclid(FRAME_STEP);
-        let low = (-first).clamp(0, SEARCH_STEPS as i64) as usize;
-        let high = (lane.len() as i64 - first).clamp(low as i64, SEARCH_STEPS as i64) as usize;
+        let low = (-first).clamp(0, steps) as usize;
+        let high = (lane.len() as i64 - first).clamp(low as i64, steps) as usize;
         if high > low {
             let index = (first + low as i64) as usize;
             for (score, &value) in scores[low..high]
@@ -1908,7 +2006,7 @@ mod tests {
             }
         }
         let sections = split_fit(&times, &speech_rise(&voice), &cancel).unwrap();
-        let (cues, cuts) = correct_sections(numbered(&times), &sections, i64::MAX).unwrap();
+        let (cues, cuts, _) = correct_sections(numbered(&times), &sections, i64::MAX).unwrap();
         assert_eq!(cuts.len(), 1);
         assert!((cuts[0].change_ms + missing).abs() <= 40);
         let dropped: Vec<usize> = cuts[0].dropped.iter().map(|s| s.parse().unwrap()).collect();
@@ -1927,11 +2025,48 @@ mod tests {
         }
         let sections = split_fit(&times, &speech_rise(&voice), &cancel).unwrap();
         assert_eq!(sections.len(), 21);
-        let (_, cuts) = correct_sections(numbered(&times), &sections, i64::MAX).unwrap();
+        let (_, cuts, _) = correct_sections(numbered(&times), &sections, i64::MAX).unwrap();
         assert!(
             cuts.iter()
                 .all(|cut| cut.change_ms > 0 && cut.dropped.is_empty())
         );
+    }
+
+    #[test]
+    fn split_fit_follows_scenes_longer_than_a_minute() {
+        let (times, _, _) = dialogue(1.0, 0);
+        let cancel = AtomicBool::new(false);
+        let speak = |shift: &dyn Fn(usize) -> Option<i64>| {
+            let mut voice = vec![0; 200_000];
+            for (cue, time) in times.iter().enumerate() {
+                if let Some(shift) = shift(cue) {
+                    let frame = ((time + shift) / FRAME_MS) as usize;
+                    voice[frame..frame + 45].fill(1);
+                }
+            }
+            speech_rise(&voice)
+        };
+        let missing = times[300] - times[250];
+        assert!(missing > SEARCH_MS);
+        // The video adds a scene at cue 120 and lacks the one between cues 250 and 300.
+        let rise = speak(&|cue| match cue {
+            0..120 => Some(0),
+            120..250 => Some(400_000),
+            250..300 => None,
+            _ => Some(400_000 - missing),
+        });
+        let sections = split_fit(&times, &rise, &cancel).unwrap();
+        let (cues, cuts, _) = correct_sections(numbered(&times), &sections, i64::MAX).unwrap();
+        assert_eq!(cuts.len(), 2);
+        assert!((cuts[0].change_ms - 400_000).abs() <= 40);
+        assert!((cuts[1].change_ms + missing).abs() <= 40);
+        assert!((49..=51).contains(&cuts[1].dropped.len()));
+        assert!(cues.windows(2).all(|pair| pair[0].end <= pair[1].start));
+
+        // A longer opening moves every cue by the same amount.
+        let sections = split_fit(&times, &speak(&|_| Some(400_000)), &cancel).unwrap();
+        assert_eq!(sections.len(), 1);
+        assert!((sections[0].shift - 400_000).abs() <= 40);
     }
 
     #[test]
@@ -1955,7 +2090,7 @@ mod tests {
         let sections = split_fit(&times, &rise, &cancel).unwrap();
         assert_eq!(sections.len(), 4);
         let cues = numbered(&times);
-        let (cues, cuts) = correct_sections(cues, &sections, i64::MAX).unwrap();
+        let (cues, cuts, _) = correct_sections(cues, &sections, i64::MAX).unwrap();
         let wrong = cues
             .iter()
             .filter(|cue| {

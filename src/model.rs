@@ -48,6 +48,8 @@ pub struct Analysis {
     pub shift_ms: i64,
     /// Places where the offset changes, when the subtitles follow another edit.
     pub cuts: Vec<Cut>,
+    /// Parts of the video, in milliseconds, whose speech does not confirm their offset.
+    pub unsure: Vec<std::ops::Range<i64>>,
     pub residuals: Vec<i64>,
 }
 /// A difference between the video and the edit its subtitles were made for.

@@ -128,26 +128,57 @@ impl Entry {
         let Some(preview) = &self.preview else {
             return Vec::new();
         };
-        preview
+        let clock = |ms: i64| {
+            let time = (ms + self.delay).max(0) / 1000;
+            format!("{}:{:02}:{:02}", time / 3600, time / 60 % 60, time % 60)
+        };
+        let unsure = preview.analysis.unsure.iter().map(|part| Issue {
+            missing: false,
+            seconds: ((part.start + self.delay) as f64 / 1000.).max(0.),
+            text: format!(
+                "{}~{} 구간은 음성과 뚜렷하게 맞지 않습니다. 자막 시간을 확인하세요.",
+                clock(part.start),
+                clock(part.end),
+            ),
+        });
+        let mut issues: Vec<_> = preview
             .analysis
             .cuts
             .iter()
             .filter(|cut| cut.change_ms.abs() >= NOTABLE_MS || !cut.dropped.is_empty())
             .map(|cut| {
                 let seconds = ((cut.at + self.delay) as f64 / 1000.).max(0.);
-                let time = seconds as i64;
-                let time = format!("{}:{:02}:{:02}", time / 3600, time / 60 % 60, time % 60);
+                let time = clock(cut.at);
                 let length = cut.change_ms.abs() as f64 / 1000.;
+                let length = if length < 60. {
+                    format!("{length:.1}초")
+                } else {
+                    let length = length.round() as i64;
+                    format!("{}분 {}초", length / 60, length % 60)
+                };
                 let missing = cut.change_ms > 0;
                 let text = if missing {
-                    format!("{time} 이후 영상이 {length:.1}초 더 깁니다. 자막이 없는 대사가 있을 수 있습니다.")
+                    format!("{time} 이후 영상이 {length} 더 깁니다. 자막이 없는 대사가 있을 수 있습니다.")
                 } else if cut.dropped.is_empty() {
-                    format!("{time} 이후 자막이 {length:.1}초 더 깁니다. 이 부근의 자막을 확인하세요.")
+                    format!("{time} 이후 자막이 {length} 더 깁니다. 이 부근의 자막을 확인하세요.")
                 } else {
+                    // Only lines next to the cut can be dropped by mistake, so long lists keep
+                    // both ends.
+                    const ENDS: usize = 5;
+                    let dropped = &cut.dropped;
+                    let lines = if dropped.len() <= 2 * ENDS {
+                        dropped.join(" / ")
+                    } else {
+                        format!(
+                            "{} / … / {}",
+                            dropped[..ENDS].join(" / "),
+                            dropped[dropped.len() - ENDS..].join(" / "),
+                        )
+                    };
                     format!(
-                        "{time} 이후 자막이 {length:.1}초 더 깁니다. 영상에 없는 장면의 자막 {}개를 뺐습니다: {}",
-                        cut.dropped.len(),
-                        cut.dropped.join(" / ").replace('\n', " "),
+                        "{time} 이후 자막이 {length} 더 깁니다. 영상에 없는 장면의 자막 {}개를 뺐습니다: {}",
+                        dropped.len(),
+                        lines.replace('\n', " "),
                     )
                 };
                 Issue {
@@ -156,7 +187,10 @@ impl Entry {
                     text,
                 }
             })
-            .collect()
+            .chain(unsure)
+            .collect();
+        issues.sort_by(|a, b| a.seconds.total_cmp(&b.seconds));
+        issues
     }
     /// Whether an unsaved result may leave dialogue without subtitles.
     pub fn missing_subtitles(&self) -> bool {
@@ -165,10 +199,9 @@ impl Entry {
     /// Whether the result can be saved without the user looking at it first.
     pub fn batch_ready(&self) -> bool {
         self.stage == Stage::Ready
-            && self
-                .preview
-                .as_ref()
-                .is_some_and(|preview| preview.analysis.cuts.is_empty())
+            && self.preview.as_ref().is_some_and(|preview| {
+                preview.analysis.cuts.is_empty() && preview.analysis.unsure.is_empty()
+            })
     }
     pub fn can_save(&self) -> bool {
         self.preview.is_some() && !self.locked() && !self.stage.pending()
