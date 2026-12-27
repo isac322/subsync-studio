@@ -33,7 +33,7 @@ snapshot() { # name, directory, mksquashfs options
   shift 2
   mkdir -p "$images"
   sudo mksquashfs "$directory" "$images/$name.sqfs" -noappend -quiet -no-progress \
-    -comp zstd -Xcompression-level 6 "$@"
+    -comp zstd -Xcompression-level 12 "$@"
   sudo chown "$USER" "$images/$name.sqfs"
   ls -lh "$images/$name.sqfs"
 }

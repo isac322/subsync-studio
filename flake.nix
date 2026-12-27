@@ -41,6 +41,8 @@
           ];
         };
         cargoLock.lockFile = ./Cargo.lock;
+        # CI runs the tests of the debug build in a job of its own.
+        doCheck = buildType == "release";
         nativeBuildInputs = [ pkgs.pkg-config pkgs.makeWrapper ];
         buildInputs = buildLibraries;
 
@@ -50,6 +52,7 @@
         postPatch = ''
           if [ -d "$NIX_BUILD_TOP/cargo-target" ]; then
             ln -s "$NIX_BUILD_TOP/cargo-target" target
+            export CARGO_INCREMENTAL=0
             find . -type f -exec touch {} +
             find "$cargoDepsCopy" -exec touch --no-dereference --date=@1 {} +
           fi

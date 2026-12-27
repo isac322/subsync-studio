@@ -38,7 +38,7 @@ zruntime = { version = "0.2.5", default-features = false, features = ["helper"] 
 debug = 0
 
 # Tests analyze synthetic audio, which is slow without optimizations.
-[profile.dev.package.subsync-studio]
+[profile.test.package.subsync-studio]
 opt-level = 2
 
 [profile.release]
