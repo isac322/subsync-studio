@@ -1,6 +1,7 @@
 use crate::model::Tools;
 use anyhow::{Context, Result, anyhow, bail};
 use libloading::Library;
+use std::borrow::Cow;
 use std::ffi::{CStr, CString, c_char, c_int, c_ulong, c_void};
 use std::path::Path;
 use std::ptr;
@@ -13,13 +14,16 @@ const HEIGHT: u32 = 450;
 const STRIDE: usize = WIDTH as usize * 4;
 const PIXEL_BYTES: usize = STRIDE * HEIGHT as usize;
 const RENDER_ALIGNMENT: usize = 64;
+const DECODER_PENDING: &str = "확인 중";
 
 type Frame = (Vec<u8>, u32, u32);
+type Decoder = Cow<'static, str>;
 
 #[derive(Default)]
 struct Snapshot {
     frame: Option<Frame>,
     error: Option<anyhow::Error>,
+    decoder: Option<Decoder>,
     position: f64,
     playing: bool,
 }
@@ -75,6 +79,7 @@ pub struct Player {
     controls: Arc<Mailbox>,
     wake: Arc<SyncSender<()>>,
     latest: Arc<Mutex<Snapshot>>,
+    decoder: Decoder,
     position: f64,
     playing: bool,
 }
@@ -129,6 +134,7 @@ impl Player {
             controls,
             wake,
             latest,
+            decoder: Cow::Borrowed(DECODER_PENDING),
             position: 0.0,
             playing: false,
         })
@@ -161,6 +167,9 @@ impl Player {
             Ok(mut latest) => {
                 self.position = latest.position;
                 self.playing = latest.playing;
+                if let Some(decoder) = latest.decoder.take() {
+                    self.decoder = decoder;
+                }
                 if let Some(error) = latest.error.take() {
                     return Err(error);
                 }
@@ -177,6 +186,10 @@ impl Player {
 
     pub fn playing(&self) -> bool {
         self.playing
+    }
+
+    pub fn decoder(&self) -> &str {
+        &self.decoder
     }
 
     fn send(&self, control: Control) {
@@ -246,6 +259,8 @@ const RENDER_SW_STRIDE: c_int = 19;
 const RENDER_SW_POINTER: c_int = 20;
 const RENDER_UPDATE_FRAME: u64 = 1;
 
+const FORMAT_NONE: c_int = 0;
+const FORMAT_STRING: c_int = 1;
 const FORMAT_FLAG: c_int = 3;
 const FORMAT_DOUBLE: c_int = 5;
 const EVENT_NONE: c_int = 0;
@@ -260,6 +275,25 @@ const END_FILE_ERROR: c_int = 4;
 const OBSERVE_POSITION: u64 = 1;
 const OBSERVE_PAUSE: u64 = 2;
 const OBSERVE_EOF: u64 = 3;
+const OBSERVE_DECODER: u64 = 4;
+
+fn decoder_label(method: &CStr) -> Decoder {
+    let method = method.to_bytes();
+    Cow::Borrowed(match method.strip_suffix(b"-copy").unwrap_or(method) {
+        b"no" => "CPU",
+        b"nvdec" | b"cuda" => "NVDEC",
+        b"vaapi" => "VA-API",
+        b"d3d11va" => "D3D11VA",
+        b"dxva2" => "DXVA2",
+        b"videotoolbox" => "VideoToolbox",
+        b"vulkan" => "Vulkan Video",
+        b"vdpau" => "VDPAU",
+        b"qsv" => "Quick Sync",
+        b"drm" => "DRM",
+        b"mediacodec" => "MediaCodec",
+        _ => return Cow::Owned(String::from_utf8_lossy(method).into_owned()),
+    })
+}
 
 #[repr(u64)]
 #[derive(Clone, Copy)]
@@ -442,11 +476,9 @@ impl Core {
             (c"load-scripts", c"no"),
             (c"osc", c"no"),
             (c"vo", c"libmpv"),
-            // A busy GPU can stall hardware decoding for seconds, and frames must be copied back
-            // for the software renderer anyway. The CPU keeps up at this preview size.
-            (c"hwdec", c"no"),
-            (c"framedrop", c"decoder+vo"),
-            (c"vd-lavc-skiploopfilter", c"nonref"),
+            // mpv probes native copy-back decoders in priority order and falls
+            // back to software. The software render API needs CPU-accessible frames.
+            (c"hwdec", c"auto-copy"),
             (c"sws-fast", c"yes"),
             (c"video-timing-offset", c"0"),
             (c"audio-display", c"no"),
@@ -482,6 +514,7 @@ impl Core {
             (OBSERVE_POSITION, c"time-pos", FORMAT_DOUBLE),
             (OBSERVE_PAUSE, c"pause", FORMAT_FLAG),
             (OBSERVE_EOF, c"eof-reached", FORMAT_FLAG),
+            (OBSERVE_DECODER, c"hwdec-current", FORMAT_STRING),
         ] {
             api.check(
                 unsafe { (api.mpv_observe_property)(handle, tag, name.as_ptr(), format) },
@@ -572,6 +605,7 @@ impl Core {
             }
 
             let mut changed = false;
+            let mut decoder = None;
             loop {
                 // mpv owns event data until the next call to mpv_wait_event.
                 let event = unsafe { &*(self.api.mpv_wait_event)(self.handle, 0.0) };
@@ -616,6 +650,15 @@ impl Core {
                                 eof = unsafe { *property.data.cast::<c_int>() } != 0;
                                 changed = true;
                             }
+                            (OBSERVE_DECODER, FORMAT_STRING) => {
+                                let method = unsafe {
+                                    CStr::from_ptr(*property.data.cast::<*const c_char>())
+                                };
+                                decoder = Some(decoder_label(method));
+                            }
+                            (OBSERVE_DECODER, FORMAT_NONE) => {
+                                decoder = Some(Cow::Borrowed(DECODER_PENDING));
+                            }
                             _ => {}
                         }
                     }
@@ -652,10 +695,13 @@ impl Core {
             } else {
                 None
             };
-            if changed || frame.is_some() {
+            if changed || decoder.is_some() || frame.is_some() {
                 let mut state = latest.lock().unwrap();
                 state.position = position;
                 state.playing = ready && !paused && !eof;
+                if decoder.is_some() {
+                    state.decoder = decoder;
+                }
                 if let Some(frame) = frame {
                     state.frame = Some(frame);
                 }
@@ -754,6 +800,59 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires ffmpeg with libx264 and libmpv"]
+    fn preview_observes_active_decoder() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let subtitle = dir.path().join("preview.srt");
+        fs::write(&subtitle, "1\n00:00:02,000 --> 00:00:03,000\nPreview\n\n")?;
+        let library = std::env::var("MPV_TEST_LIBRARY").unwrap_or_default();
+        let h264_decoder = std::env::var("MPV_TEST_DECODER").ok();
+
+        for (codec, pixel_format, expected) in [
+            ("libx264", "yuv420p", h264_decoder.as_deref()),
+            ("qtrle", "rgb24", Some("CPU")),
+        ] {
+            let video = dir.path().join(format!("{codec}.mov"));
+            let status = Command::new("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=blue:s=320x240:r=24:d=1",
+                    "-c:v",
+                    codec,
+                    "-pix_fmt",
+                    pixel_format,
+                ])
+                .arg(&video)
+                .status()?;
+            assert!(status.success());
+
+            let mut player = Player::open(&video, &subtitle, 0, &library, Some(c"null"))?;
+            assert_eq!(player.decoder(), DECODER_PENDING);
+            frame_at(&mut player, 0.0, false)?;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while player.decoder() == DECODER_PENDING {
+                assert!(
+                    Instant::now() < deadline,
+                    "decoder was not reported for {codec}"
+                );
+                thread::sleep(Duration::from_millis(10));
+                player.tick()?;
+            }
+            assert!(!player.decoder().is_empty());
+            if let Some(expected) = expected {
+                assert_eq!(player.decoder(), expected, "{codec}");
+            }
+            eprintln!("Active preview decoder for {codec}: {}", player.decoder());
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires ffmpeg, libmpv with software rendering, and a system font"]
     fn software_preview_fits_video_and_delays_only_the_external_subtitle() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -833,7 +932,14 @@ mod tests {
     }
 
     fn frame_at(player: &mut Player, position: f64, subtitle: bool) -> Result<Frame> {
-        let deadline = Instant::now() + Duration::from_secs(4);
+        // Hardware decoder initialization can exceed four seconds on a busy GPU.
+        // Subsequent seeks still use the normal frame deadline.
+        let timeout = if player.decoder() == DECODER_PENDING {
+            15
+        } else {
+            4
+        };
+        let deadline = Instant::now() + Duration::from_secs(timeout);
         while Instant::now() < deadline {
             if let Some(frame) = player.tick()? {
                 let pixels = &frame.0;

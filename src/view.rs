@@ -824,7 +824,10 @@ impl Studio {
                     },
                     p.analysis.residuals.len()
                 )))
-                .child(correction(&p.analysis, e.delay));
+                .child(correction(&p.analysis, e.delay))
+                .when_some(self.player.as_ref(), |d, p| {
+                    d.child(label(format!("영상 디코더  {}", p.decoder())))
+                });
         }
         if e.stage == Stage::Saved
             && let Some(path) = &e.output
