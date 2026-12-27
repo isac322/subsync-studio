@@ -39,7 +39,7 @@ Make sure `~/.local/bin` is in the desktop session's PATH. Open Subsync Studio i
 
 ## Timing limits
 
-The app fits a time offset and a constant playback-rate difference. When a suitable embedded subtitle index is available, it checks candidate timings against selected audio samples across the film. Otherwise it analyzes the full audio stream. Audio checks are statistical and can miss local edits. Different cuts, sparse speech or short subtitles can cause rejection. Review before saving, especially with dubbed tracks. Existing tracks are retained, including any existing Korean tracks.
+The app fits a time offset and a constant playback-rate difference. When a suitable embedded subtitle index is available, it checks candidate timings against selected audio samples across the film. Otherwise it samples dialogue in eight parts of the selected audio track and analyzes the full stream only when the samples disagree or are too sparse. Audio checks are statistical and can miss local edits, especially between samples. Different cuts, sparse speech or short subtitles can cause rejection. Review before saving, especially with dubbed tracks. Existing tracks are retained, including any existing Korean tracks.
 
 ## Development and packaging
 
