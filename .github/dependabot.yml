@@ -1,0 +1,34 @@
+version: 2
+multi-ecosystem-groups:
+  # The Rust overlay in flake.lock has to know the compiler version that
+  # rust-toolchain.toml asks for, so both move in one pull request.
+  toolchain:
+    schedule:
+      interval: weekly
+      day: monday
+updates:
+  - package-ecosystem: rust-toolchain
+    directory: /
+    patterns: ['*']
+    multi-ecosystem-group: toolchain
+  - package-ecosystem: nix
+    directory: /
+    patterns: ['*']
+    multi-ecosystem-group: toolchain
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      # GPUI crates only build together.
+      crates:
+        patterns: ['*']
+  - package-ecosystem: github-actions
+    directories: [/, /.github/actions/*]
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      actions:
+        patterns: ['*']
