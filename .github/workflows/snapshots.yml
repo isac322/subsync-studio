@@ -28,7 +28,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        profile: [dev, release]
+        dependencies: [check, dev, release]
         versions: ${{ fromJSON(github.event_name == 'push' && '["current"]' || '["current", "upcoming"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -41,12 +41,12 @@ jobs:
       - id: linux
         uses: ./.github/actions/linux
         with:
-          profile: ${{ matrix.profile }}
+          dependencies: ${{ matrix.dependencies }}
           fresh: true
       - name: Save the tools
-        if: matrix.profile == 'dev' && steps.linux.outputs.base-hit != 'true'
+        if: matrix.dependencies == 'dev' && steps.linux.outputs.base-hit != 'true'
         run: .github/ci/linux.sh save-base
-      - if: matrix.profile == 'dev' && steps.linux.outputs.base-hit != 'true'
+      - if: matrix.dependencies == 'dev' && steps.linux.outputs.base-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/snapshots/base.sqfs
@@ -54,18 +54,19 @@ jobs:
       - name: Compile the dependencies
         if: steps.linux.outputs.deps-hit != 'true'
         env:
-          PROFILE: ${{ matrix.profile }}
+          NAME: ${{ matrix.dependencies }}
         run: |
-          if [[ $PROFILE == dev ]]; then
-            .github/ci/linux.sh run cargo clippy --locked --all-targets
-            .github/ci/linux.sh run cargo test --locked --no-run
-          fi
-          .github/ci/linux.sh run cargo build --locked --profile "$PROFILE"
-          .github/ci/linux.sh save-deps "$PROFILE"
+          case $NAME in
+            check) command=(clippy --all-targets) ;;
+            dev) command=(test --no-run) ;;
+            release) command=(build --release) ;;
+          esac
+          .github/ci/linux.sh run cargo "${command[@]}" --locked
+          .github/ci/linux.sh save-deps "$NAME"
       - if: steps.linux.outputs.deps-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
-          path: ~/snapshots/${{ matrix.profile }}.sqfs
+          path: ~/snapshots/${{ matrix.dependencies }}.sqfs
           key: ${{ steps.linux.outputs.deps-key }}
   nix:
     strategy:

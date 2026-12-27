@@ -44,6 +44,7 @@
         cargoLock.lockFile = ./Cargo.lock;
         # CI runs the tests of the debug build in a job of its own.
         doCheck = buildType == "release";
+        dontStrip = buildType != "release";
         nativeBuildInputs = [ pkgs.pkg-config pkgs.makeWrapper ];
         buildInputs = buildLibraries;
 
@@ -68,8 +69,10 @@
 
         postFixup = ''
           wrapProgram "$out/bin/subsync-studio" \
-            --prefix PATH : "${lib.makeBinPath runtimeTools}" \
-            --prefix LD_LIBRARY_PATH : "${runtimeLibraryPath}"
+            ${lib.optionalString (buildType == "release") ''
+              --prefix PATH : "${lib.makeBinPath runtimeTools}" \
+              --prefix LD_LIBRARY_PATH : "${runtimeLibraryPath}"
+            ''}
         '';
 
         meta = {
@@ -88,7 +91,8 @@
         subsync-studio = package;
       };
 
-      # Fast enough for every change: the same package without optimizations.
+      # Fast enough for every change: the same package without optimizations and
+      # without the media tools and libraries that it only needs at runtime.
       checks.${system}.default = mkPackage "debug";
 
       apps.${system}.default = {

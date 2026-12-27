@@ -39,7 +39,7 @@ snapshot() { # name, directory, mksquashfs options
 }
 
 case $1 in
-  mount) # profile
+  mount) # name of the dependencies
     if [[ -f $images/base.sqfs ]]; then
       overlay "$images/base.sqfs" "$root"
     else
@@ -62,9 +62,9 @@ case $1 in
   save-base)
     snapshot base "$root" -e deps
     ;;
-  save-deps) # profile
+  save-deps) # name
     # Only dependencies are kept, never artifacts of this package.
-    run cargo clean --package "$(run cargo pkgid | tr -d '\r')" --profile "$2"
+    run cargo clean --package "$(run cargo pkgid | tr -d '\r')" --profile "${2/check/dev}"
     snapshot "$2" "$root/deps"
     ;;
   *)

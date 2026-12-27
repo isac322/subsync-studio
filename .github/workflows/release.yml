@@ -24,7 +24,7 @@ jobs:
           test "$GITHUB_REF_NAME" = "v$version"
       - uses: ./.github/actions/linux
         with:
-          profile: release
+          dependencies: release
       - name: Build and inspect the packages
         run: .github/ci/linux.sh run scripts/dist.sh
       - name: Require passing CI on main for this commit
