@@ -52,6 +52,23 @@ fn run_captured<T: Send>(
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
+        #[cfg(target_os = "linux")]
+        {
+            let parent = std::process::id() as libc::pid_t;
+            // Stop writers before they can continue filling a deleted output.
+            // Only async-signal-safe syscalls run between fork and exec.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent {
+                        return Err(io::Error::from_raw_os_error(libc::ECANCELED));
+                    }
+                    Ok(())
+                });
+            }
+        }
     }
     #[cfg(windows)]
     {
@@ -612,15 +629,11 @@ pub fn write_srt(path: &Path, cues: &[Cue]) -> Result<()> {
         .with_context(|| format!("자막 파일을 저장하지 못했습니다: {}", path.display()))
 }
 
-pub(crate) fn temporary_srt(cues: &[Cue]) -> Result<tempfile::TempPath> {
+pub(crate) fn preview_stream(cues: &[Cue]) -> Result<std::ffi::CString> {
     validate_cues(cues)?;
-    let mut file = tempfile::Builder::new()
-        .suffix(".srt")
-        .tempfile()
-        .context("임시 자막 파일을 만들지 못했습니다.")?;
-    write_cues(&mut BufWriter::new(file.as_file_mut()), cues)
-        .context("임시 자막 파일을 저장하지 못했습니다.")?;
-    Ok(file.into_temp_path())
+    let mut stream = b"memory://".to_vec();
+    write_cues(&mut stream, cues)?;
+    Ok(std::ffi::CString::new(stream)?)
 }
 
 fn cancelled(cancel: &AtomicBool) -> Result<()> {
@@ -763,8 +776,7 @@ pub fn merge(
     let parent = output
         .parent()
         .context("결과 파일의 폴더를 확인하지 못했습니다.")?;
-    let folder =
-        tempfile::tempdir_in(parent).context("결과를 위한 임시 폴더를 만들지 못했습니다.")?;
+    let folder = crate::scratch::Workspace::new(parent)?;
     let corrected = folder.path().join("corrected.srt");
     progress(0.0, "보정 자막 저장 중");
     write_srt(&corrected, cues)?;

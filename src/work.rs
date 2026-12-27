@@ -45,7 +45,6 @@ fn report_progress(tx: Sender<Event>) -> impl Fn(f32, &str) + Send + Sync {
 
 pub struct Preview {
     pub analysis: Analysis,
-    pub subtitles: tempfile::TempPath,
     pub used_reference: bool,
 }
 
@@ -101,10 +100,8 @@ impl Job {
                     cancel,
                 },
             )?;
-            let subtitles = media::temporary_srt(&analysis.cues)?;
             Ok(Event::Ready(Preview {
                 analysis,
-                subtitles,
                 used_reference,
             }))
         })

@@ -33,6 +33,7 @@
             ./LICENSE
             ./THIRD-PARTY-NOTICES
             ./src
+            ./tests
             ./scripts/install.sh
             ./packaging/linux/com.bhyoo.SubsyncStudio.desktop
             ./packaging/linux/com.bhyoo.SubsyncStudio.metainfo.xml

@@ -770,7 +770,7 @@ fn signals(
         return Ok((read_voice(None)?, Vec::new()));
     };
 
-    let folder = tempfile::tempdir().context("참조 자막을 위한 임시 폴더를 만들지 못했습니다.")?;
+    let folder = crate::scratch::Workspace::new(&std::env::temp_dir())?;
     // Keep the absolute container timestamps and avoid decoding/re-encoding the SRT track.
     let srt = folder.path().join("reference.srt");
     let voice = read_voice(Some((track.ordinal, srt.as_path())));

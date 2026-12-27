@@ -8,6 +8,7 @@ mod model;
 mod player;
 mod project;
 mod queue;
+mod scratch;
 mod settings;
 mod sync;
 mod view;
@@ -463,7 +464,7 @@ impl Studio {
             self.player_id = Some(entry.id);
             match Player::new(
                 entry.files.video.as_ref().unwrap(),
-                &p.subtitles,
+                &p.analysis.cues,
                 entry.audio,
                 &self.prefs.tools,
             ) {
@@ -647,6 +648,10 @@ impl Studio {
     }
 }
 fn main() {
+    #[cfg(not(test))]
+    if scratch::run_if_requested() {
+        return;
+    }
     let Some(launch) = desktop::Launch::parse() else {
         return;
     };
@@ -659,6 +664,7 @@ fn main() {
             None
         }
     };
+    scratch::recover();
     gpui_platform::application()
         .with_assets(gpui_kit_assets::AllAssets)
         .run(move |cx| {

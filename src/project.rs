@@ -170,7 +170,8 @@ impl Settings {
         let path = Self::path()?;
         let dir = path.parent().unwrap();
         fs::create_dir_all(dir)?;
-        let tmp = tempfile::NamedTempFile::new_in(dir)?;
+        let workspace = crate::scratch::Workspace::new(dir)?;
+        let tmp = tempfile::NamedTempFile::new_in(workspace.path())?;
         serde_json::to_writer_pretty(tmp.as_file(), self)?;
         tmp.persist(path)?;
         Ok(())

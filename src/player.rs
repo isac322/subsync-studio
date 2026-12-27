@@ -1,4 +1,4 @@
-use crate::model::Tools;
+use crate::model::{Cue, Tools};
 use anyhow::{Context, Result, anyhow, bail};
 use libloading::Library;
 use std::borrow::Cow;
@@ -94,19 +94,20 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn new(video: &Path, subtitle: &Path, audio: usize, tools: &Tools) -> Result<Self> {
+    pub fn new(video: &Path, subtitle: &[Cue], audio: usize, tools: &Tools) -> Result<Self> {
         Self::open(video, subtitle, audio, &tools.mpv, None)
     }
 
     fn open(
         video: &Path,
-        subtitle: &Path,
+        subtitle: &[Cue],
         audio: usize,
         library: &str,
         audio_output: Option<&'static CStr>,
     ) -> Result<Self> {
         let video = path_arg(video)?;
-        let subtitle = path_arg(subtitle)?;
+        // libmpv consumes the SRT bytes after memory:// directly, without a filesystem path.
+        let subtitle = crate::media::preview_stream(subtitle)?;
         let audio = audio
             .checked_add(1)
             .context("음성 트랙 번호가 올바르지 않습니다.")?;
@@ -865,8 +866,11 @@ mod tests {
     #[ignore = "requires ffmpeg with libx264 and libmpv"]
     fn preview_observes_active_decoder() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let subtitle = dir.path().join("preview.srt");
-        fs::write(&subtitle, "1\n00:00:02,000 --> 00:00:03,000\nPreview\n\n")?;
+        let subtitle = [Cue {
+            start: 2000,
+            end: 3000,
+            text: "Preview".into(),
+        }];
         let library = std::env::var("MPV_TEST_LIBRARY").unwrap_or_default();
         let h264_decoder = std::env::var("MPV_TEST_DECODER").ok();
 
@@ -919,15 +923,15 @@ mod tests {
     fn software_preview_fits_video_and_delays_only_the_external_subtitle() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let internal = dir.path().join("internal.srt");
-        let external = dir.path().join("교정, 자막.srt");
+        let external = [Cue {
+            start: 250,
+            end: 1250,
+            text: "EXTERNAL SUBTITLE".into(),
+        }];
         let video = dir.path().join("video.mkv");
         fs::write(
             &internal,
             "1\n00:00:00,000 --> 00:00:03,000\nINTERNAL SUBTITLE\n\n",
-        )?;
-        fs::write(
-            &external,
-            "1\n00:00:00,250 --> 00:00:01,250\nEXTERNAL SUBTITLE\n\n",
         )?;
         let status = Command::new("ffmpeg")
             .args([
