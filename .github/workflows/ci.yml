@@ -1,130 +1,76 @@
-name: Linux CI and release
+name: CI
 on:
   pull_request:
   push:
-    branches: [main]
-    tags: ['v*']
+    branches: [main, 'ci/**']
   workflow_dispatch:
-    inputs:
-      aur_tag:
-        description: Existing release tag to redeploy to AUR only (leave empty for CI)
-        type: string
-        default: ''
 permissions:
   contents: read
 concurrency:
-  group: linux-${{ github.workflow }}-${{ github.ref }}-${{ inputs.aur_tag || 'build' }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
-env:
-  CARGO_TERM_COLOR: always
-  CARGO_BUILD_JOBS: 3
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
-  linux:
-    if: ${{ !inputs.aur_tag }}
+  lint:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Install build and playback libraries
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential pkg-config libfontconfig1-dev libfreetype-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libx11-xcb-dev libvulkan1 libmpv2 ffmpeg mkvtoolnix fonts-dejavu-core fonts-noto-cjk appstream desktop-file-utils rpm libasound2-dev libssl-dev libzstd-dev
-          rustc --version
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - uses: ./.github/actions/linux
         with:
-          shared-key: linux-release
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          profile: dev
       - name: Validate sources and desktop metadata
         run: |
-          cargo fmt --check
-          shellcheck scripts/*.sh
-          desktop-file-validate packaging/linux/*.desktop
-          appstreamcli validate --no-net packaging/linux/*.xml
-          cargo clippy --locked --release --all-targets -- -D warnings
+          .github/ci/linux.sh run bash -euxc '
+            cargo fmt --check
+            shellcheck scripts/*.sh .github/ci/*.sh
+            desktop-file-validate packaging/linux/*.desktop
+            appstreamcli validate --no-net packaging/linux/*.xml
+            cargo clippy --locked --all-targets -- -D warnings
+          '
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/linux
+        with:
+          profile: dev
       - name: Run tests with real media tools
-        run: cargo test --locked --release -- --include-ignored
-      - name: Build and verify install layout
-        run: |
-          cargo build --locked --release
-          DESTDIR="$RUNNER_TEMP/stage" scripts/install.sh
-          "$RUNNER_TEMP/stage/usr/bin/subsync-studio" --version
-          mkdir -p dist
-          version=$(python3 -c 'import tomllib;print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
-          tar -C "$RUNNER_TEMP/stage" -czf "dist/subsync-studio-$version-x86_64.tar.gz" usr
-      - name: Package and inspect Debian and RPM archives
-        run: |
-          curl -fsSL --retry 3 https://github.com/goreleaser/nfpm/releases/download/v2.49.2/nfpm_2.49.2_Linux_x86_64.tar.gz -o "$RUNNER_TEMP/nfpm.tar.gz"
-          echo "494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15  $RUNNER_TEMP/nfpm.tar.gz" | sha256sum -c -
-          tar -xf "$RUNNER_TEMP/nfpm.tar.gz" -C "$RUNNER_TEMP" nfpm
-          NFPM="$RUNNER_TEMP/nfpm" scripts/packages.sh
-          dpkg-deb -x dist/*.deb "$RUNNER_TEMP/deb"
-          cmp target/release/subsync-studio "$RUNNER_TEMP/deb/usr/bin/subsync-studio"
-          rpm -qpl dist/*.rpm | grep -Fx /usr/bin/subsync-studio
-          (cd dist && sha256sum -- *.deb *.rpm *.tar.gz > SHA256SUMS)
+        run: .github/ci/linux.sh run cargo test --locked -- --include-ignored
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: linux
+        uses: ./.github/actions/linux
+        with:
+          profile: auto
+      - name: Build and inspect the packages
+        env:
+          PROFILE: ${{ steps.linux.outputs.profile }}
+        run: .github/ci/linux.sh run scripts/dist.sh "$PROFILE"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: linux-x86_64
+          name: linux-x86_64-${{ steps.linux.outputs.profile }}
           path: dist/*
+          compression-level: 0
           if-no-files-found: error
   nix:
-    if: ${{ !inputs.aur_tag }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa
-        with:
-          source-tag: v3.25.0
-      - run: nix build --no-write-lock-file -L .#subsync-studio
-      - run: result/bin/subsync-studio --version
-  release:
-    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
-    runs-on: ubuntu-24.04
-    needs: [linux, nix]
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          name: linux-x86_64
-          path: dist
-      - name: Publish verified tag
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - uses: ./.github/actions/nix
+      - name: Build and start the flake package
         run: |
-          version=$(python3 -c 'import tomllib;print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
-          test "$GITHUB_REF_NAME" = "v$version"
-          (cd dist && sha256sum -c SHA256SUMS)
-          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "Subsync Studio $version" --generate-notes
-  aur:
-    needs: release
-    if: >-
-      always() && !cancelled() &&
-      (needs.release.result == 'success' ||
-       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.aur_tag != ''))
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    permissions:
-      actions: write
-      checks: read
-      contents: read
-    steps:
-      - name: Dispatch AUR publishing from main and wait for confirmation
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.aur_tag || github.ref_name }}
-        run: |
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          run=$(gh api --method POST "repos/$GITHUB_REPOSITORY/actions/workflows/aur.yml/dispatches" \
-            -f ref=main -f "inputs[tag]=$TAG" -f 'inputs[publish]=true' \
-            -F return_run_details=true --jq '.workflow_run_id')
-          [[ "$run" =~ ^[0-9]+$ ]]
-          echo "https://github.com/$GITHUB_REPOSITORY/actions/runs/$run"
-          gh run watch "$run" --repo "$GITHUB_REPOSITORY" --exit-status --interval 20
+          .github/ci/nix.sh run build -L "path:$PWD#checks.x86_64-linux.default" --out-link /nix/var/ci/result
+          /nix/var/ci/result/bin/subsync-studio --version

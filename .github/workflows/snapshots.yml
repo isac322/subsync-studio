@@ -1,0 +1,97 @@
+# Compiling every dependency takes minutes. This runs in the background, so
+# that CI and releases only compile what a change touches.
+name: Snapshots
+on:
+  push:
+    branches: [main, 'ci/**']
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - flake.*
+      - nix/**
+      - .github/ci/**
+      - .github/actions/**
+      - .github/workflows/snapshots.yml
+  schedule:
+    # GitHub drops caches that nobody used for a week.
+    - cron: '17 3 * * */2'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: snapshots-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [dev, release]
+        versions: ${{ fromJSON(github.event_name == 'push' && '["current"]' || '["current", "upcoming"]') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - if: matrix.versions == 'upcoming'
+        run: .github/ci/upcoming.sh
+      - id: linux
+        uses: ./.github/actions/linux
+        with:
+          profile: ${{ matrix.profile }}
+          fresh: true
+      - name: Save the tools
+        if: matrix.profile == 'dev' && steps.linux.outputs.base-hit != 'true'
+        run: .github/ci/linux.sh save-base
+      - if: matrix.profile == 'dev' && steps.linux.outputs.base-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/snapshots/base.sqfs
+          key: ${{ steps.linux.outputs.base-key }}
+      - name: Compile the dependencies
+        if: steps.linux.outputs.deps-hit != 'true'
+        env:
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          if [[ $PROFILE == dev ]]; then
+            .github/ci/linux.sh run cargo clippy --locked --all-targets
+            .github/ci/linux.sh run cargo test --locked --no-run
+          fi
+          .github/ci/linux.sh run cargo build --locked --profile "$PROFILE"
+          .github/ci/linux.sh save-deps "$PROFILE"
+      - if: steps.linux.outputs.deps-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/snapshots/${{ matrix.profile }}.sqfs
+          key: ${{ steps.linux.outputs.deps-key }}
+  nix:
+    strategy:
+      fail-fast: false
+      matrix:
+        versions: ${{ fromJSON(github.event_name == 'push' && '["current"]' || '["current", "upcoming"]') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa
+        if: matrix.versions == 'upcoming'
+      - if: matrix.versions == 'upcoming'
+        run: .github/ci/upcoming.sh
+      - id: nix
+        uses: ./.github/actions/nix
+        with:
+          fresh: true
+      - name: Compile the dependencies
+        if: steps.nix.outputs.hit != 'true'
+        run: |
+          .github/ci/nix.sh run build -L "path:$PWD#checks.x86_64-linux.default" --no-link
+          .github/ci/nix.sh save
+      - if: steps.nix.outputs.hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/snapshots/nix.sqfs
+          key: ${{ steps.nix.outputs.key }}

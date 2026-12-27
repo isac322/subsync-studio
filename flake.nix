@@ -21,7 +21,8 @@
         buildLibraries runtimeLibraryPath runtimeTools;
       toolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
       rustPlatform = pkgs.makeRustPlatform { cargo = toolchain; rustc = toolchain; };
-      package = rustPlatform.buildRustPackage {
+      mkPackage = buildType: rustPlatform.buildRustPackage {
+        inherit buildType;
         pname = "subsync-studio";
         version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
 
@@ -43,9 +44,20 @@
         nativeBuildInputs = [ pkgs.pkg-config pkgs.makeWrapper ];
         buildInputs = buildLibraries;
 
+        # CI adds a folder with compiled dependencies to the sandbox. Cargo
+        # compares times, so the sources must look newer than its contents and
+        # the vendored crates older.
+        postPatch = ''
+          if [ -d /cargo-target ]; then
+            ln -s /cargo-target target
+            find . -type f -exec touch {} +
+            find "$cargoDepsCopy" -exec touch --no-dereference --date=@1 {} +
+          fi
+        '';
+
         installPhase = ''
           runHook preInstall
-          DESTDIR= PREFIX="$out" BINARY="target/${pkgs.stdenv.hostPlatform.rust.rustcTarget}/release/subsync-studio" \
+          DESTDIR= PREFIX="$out" BINARY="target/${pkgs.stdenv.hostPlatform.rust.rustcTarget}/${buildType}/subsync-studio" \
             bash scripts/install.sh
           runHook postInstall
         '';
@@ -64,12 +76,16 @@
           platforms = [ system ];
         };
       };
+      package = mkPackage "release";
     in
     {
       packages.${system} = {
         default = package;
         subsync-studio = package;
       };
+
+      # Fast enough for every change: the same package without optimizations.
+      checks.${system}.default = mkPackage "debug";
 
       apps.${system}.default = {
         type = "app";
