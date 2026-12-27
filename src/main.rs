@@ -369,6 +369,9 @@ impl Studio {
             if prior != entry.stage {
                 notice = match entry.stage {
                     Stage::Failed => Some("처리하지 못한 작업이 있습니다."),
+                    Stage::Ready if entry.missing_subtitles() => {
+                        Some("영상에 자막이 없는 구간이 있을 수 있습니다.")
+                    }
                     Stage::Saved if notice.is_none() => Some("새 MKV를 저장했습니다."),
                     Stage::Ready if notice.is_none() => Some("자막 싱크를 확인할 수 있습니다."),
                     _ => notice,
@@ -562,7 +565,7 @@ impl Studio {
     fn save_all(&mut self) {
         self.play(false);
         for entry in &mut self.entries {
-            if entry.stage == Stage::Ready {
+            if entry.batch_ready() {
                 entry.save(
                     self.prefs.output(entry.files.video.as_ref().unwrap()),
                     &self.prefs,

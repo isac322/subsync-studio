@@ -1,4 +1,5 @@
 use crate::{
+    model::Analysis,
     queue::{Entry, Stage},
     Studio,
 };
@@ -12,6 +13,7 @@ use std::{
 pub const BASE: u32 = 0x141418;
 pub const PANEL: u32 = 0x202025;
 pub const WARN: u32 = 0xffaa87;
+const ERROR: u32 = 0xff6b6b;
 pub const ACCENT: u32 = 0xff9466;
 const TEXT: u32 = 0xf5f3f0;
 pub(super) const MUTE: u32 = 0xaaa8af;
@@ -210,8 +212,9 @@ fn bar(v: f32) -> Div {
                 .w(relative(v.clamp(0., 1.))),
         )
 }
-fn tone(state: Stage) -> u32 {
-    match state {
+fn tone(e: &Entry) -> u32 {
+    match e.stage {
+        _ if e.missing_subtitles() => ERROR,
         Stage::Ready | Stage::Saved => GREEN,
         Stage::Failed | Stage::Missing => WARN,
         s if s.running() => ACCENT,
@@ -233,7 +236,21 @@ fn phase(e: &Entry) -> &str {
     }
 }
 
-fn correction(scale: f64, shift: i64) -> String {
+fn correction(analysis: &Analysis, delay: i64) -> String {
+    let (scale, shift) = (analysis.scale, analysis.shift_ms + delay);
+    if !analysis.cuts.is_empty() {
+        let shifts = || {
+            std::iter::once(analysis.shift_ms)
+                .chain(analysis.cuts.iter().map(|cut| cut.shift_ms))
+                .map(|shift| (shift + delay) as f64 / 1000.)
+        };
+        return format!(
+            "{}구간으로 나눠 보정 ({:+.2}~{:+.2}초)",
+            analysis.cuts.len() + 1,
+            shifts().fold(f64::INFINITY, f64::min),
+            shifts().fold(f64::NEG_INFINITY, f64::max),
+        );
+    }
     let offset = match shift {
         0 => String::new(),
         n => format!(
@@ -339,12 +356,48 @@ pub(super) fn reveal(element: Div, id: impl Into<ElementId>, enabled: bool) -> A
 fn state_text(e: &Entry) -> &'static str {
     if e.stopping() {
         "취소 중"
+    } else if e.missing_subtitles() {
+        "자막 누락 확인"
     } else {
         e.stage.label()
     }
 }
 
 impl Studio {
+    /// Lists where the video and subtitles differ. Clicking an entry plays that part.
+    fn issues(&self, e: &Entry, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let issues = e.issues();
+        (!issues.is_empty()).then(|| {
+            col()
+                .id("issues")
+                .flex_none()
+                .max_h(px(108.))
+                .overflow_y_scroll()
+                .children(issues.into_iter().enumerate().map(|(i, issue)| {
+                    let (title, color) = if issue.missing {
+                        ("오류", ERROR)
+                    } else {
+                        ("경고", WARN)
+                    };
+                    row()
+                        .id(("issue", i))
+                        .flex_none()
+                        .items_start()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(SOFT)))
+                        .child(div().flex_none().text_color(rgb(color)).child(title))
+                        .child(div().flex_1().min_w_0().child(issue.text))
+                        .on_click(cx.listener(move |a, _, _, cx| {
+                            a.seek(issue.seconds - 3.);
+                            cx.notify();
+                        }))
+                }))
+        })
+    }
     fn dismiss(&mut self, cx: &mut Context<Self>) {
         if self.confirm_close {
             self.confirm_close = false;
@@ -354,11 +407,7 @@ impl Studio {
         cx.notify();
     }
     fn header(&self, cx: &mut Context<Self>) -> Div {
-        let ready = self
-            .entries
-            .iter()
-            .filter(|e| e.stage == Stage::Ready)
-            .count();
+        let ready = self.entries.iter().filter(|e| e.batch_ready()).count();
         row()
             .h(px(60.))
             .flex_none()
@@ -438,7 +487,7 @@ impl Studio {
                                 } else {
                                     IconName::Frame
                                 })
-                                .text_color(rgb(if selected { ACCENT } else { tone(e.stage) }))
+                                .text_color(rgb(if selected { ACCENT } else { tone(e) }))
                                 .size(px(16.)),
                             )
                             .child(
@@ -455,7 +504,7 @@ impl Studio {
                             .pl(px(24.))
                             .gap_2()
                             .justify_between()
-                            .child(label(state_text(e)).text_color(rgb(tone(e.stage))))
+                            .child(label(state_text(e)).text_color(rgb(tone(e))))
                             .when(running, |d| d.child(div().flex_1().child(bar(e.displayed))))
                             .child(label(if running {
                                 format!("{:.0}%", e.fraction * 100.)
@@ -971,6 +1020,7 @@ impl Studio {
         } else {
             body.child(self.activity(e))
         };
+        body = body.children(self.issues(e, cx));
         if let Some(error) = &e.error {
             body = body.child(
                 div()
@@ -1002,7 +1052,7 @@ impl Studio {
             let summary = if e.stage == Stage::Saved {
                 "자막을 넣은 새 MKV를 저장했습니다.".to_owned()
             } else {
-                correction(result.scale, result.shift_ms + e.delay)
+                correction(result, e.delay)
             };
             footer = footer.child(
                 col()

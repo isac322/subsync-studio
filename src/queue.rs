@@ -48,6 +48,14 @@ impl Stage {
     }
 }
 
+/// A place the user must check because the video and its subtitles follow different edits.
+pub struct Issue {
+    /// The video has footage without subtitles, rather than subtitles without footage.
+    pub missing: bool,
+    pub seconds: f64,
+    pub text: String,
+}
+
 pub struct Entry {
     pub id: usize,
     pub files: Files,
@@ -113,6 +121,54 @@ impl Entry {
         self.worker
             .as_ref()
             .is_some_and(|j| j.cancel.load(Ordering::Relaxed))
+    }
+    pub fn issues(&self) -> Vec<Issue> {
+        // Smaller steps are within the timing error of the audio comparison.
+        const NOTABLE_MS: i64 = 500;
+        let Some(preview) = &self.preview else {
+            return Vec::new();
+        };
+        preview
+            .analysis
+            .cuts
+            .iter()
+            .filter(|cut| cut.change_ms.abs() >= NOTABLE_MS || !cut.dropped.is_empty())
+            .map(|cut| {
+                let seconds = ((cut.at + self.delay) as f64 / 1000.).max(0.);
+                let time = seconds as i64;
+                let time = format!("{}:{:02}:{:02}", time / 3600, time / 60 % 60, time % 60);
+                let length = cut.change_ms.abs() as f64 / 1000.;
+                let missing = cut.change_ms > 0;
+                let text = if missing {
+                    format!("{time} 이후 영상이 {length:.1}초 더 깁니다. 자막이 없는 대사가 있을 수 있습니다.")
+                } else if cut.dropped.is_empty() {
+                    format!("{time} 이후 자막이 {length:.1}초 더 깁니다. 이 부근의 자막을 확인하세요.")
+                } else {
+                    format!(
+                        "{time} 이후 자막이 {length:.1}초 더 깁니다. 영상에 없는 장면의 자막 {}개를 뺐습니다: {}",
+                        cut.dropped.len(),
+                        cut.dropped.join(" / ").replace('\n', " "),
+                    )
+                };
+                Issue {
+                    missing,
+                    seconds,
+                    text,
+                }
+            })
+            .collect()
+    }
+    /// Whether an unsaved result may leave dialogue without subtitles.
+    pub fn missing_subtitles(&self) -> bool {
+        self.stage == Stage::Ready && self.issues().iter().any(|issue| issue.missing)
+    }
+    /// Whether the result can be saved without the user looking at it first.
+    pub fn batch_ready(&self) -> bool {
+        self.stage == Stage::Ready
+            && self
+                .preview
+                .as_ref()
+                .is_some_and(|preview| preview.analysis.cuts.is_empty())
     }
     pub fn can_save(&self) -> bool {
         self.preview.is_some() && !self.locked() && !self.stage.pending()
@@ -259,7 +315,7 @@ impl Entry {
                     self.position = (p.analysis.cues[0].start as f64 / 1000. - 1.).max(0.);
                     self.preview = Some(p);
                     self.stage = Stage::Ready;
-                    if self.prefs.auto_save {
+                    if self.prefs.auto_save && self.batch_ready() {
                         let prefs = self.prefs.clone();
                         self.save(prefs.output(self.files.video.as_ref().unwrap()), &prefs);
                     }
