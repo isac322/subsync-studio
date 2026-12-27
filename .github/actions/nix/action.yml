@@ -17,6 +17,11 @@ runs:
     - id: keys
       shell: bash
       run: python3 .github/ci/keys.py >> "$GITHUB_OUTPUT"
+    # Mounting an image from disk first waits until it is written there.
+    - shell: bash
+      run: |
+        mkdir -p ~/snapshots
+        sudo mount -t tmpfs -o "uid=$(id -u)" tmpfs ~/snapshots
     - id: store
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
       with:

@@ -51,7 +51,7 @@ cargo test --locked --release -- --include-ignored
 
 The media tests generate their own clips with FFmpeg and require libx264, libmpv, MKVToolNix and a system font. `scripts/packages.sh` builds Debian and RPM packages from the release binary using nFPM 2.49.2. The [CI workflow](.github/workflows/ci.yml) checks the sources, tests, Linux packages and Nix flake on every change.
 
-CI mounts the build tools and compiled dependencies from snapshots, so a change compiles only what it touches. The [Snapshots workflow](.github/workflows/snapshots.yml) builds them in the background after a dependency or toolchain change on `main`, and every other day also for the versions Dependabot will propose next. Without a matching snapshot, CI starts from the closest one and takes longer.
+CI mounts the build tools and compiled dependencies from snapshots, so a change compiles only what it touches. The [Snapshots workflow](.github/workflows/snapshots.yml) builds them in the background after a dependency or toolchain change on `main`, and twice a week also for the versions Dependabot will propose next. Without a matching snapshot, CI starts from the closest one and takes longer.
 
 To release, set the version in `Cargo.toml`, `Cargo.lock` and the AppStream metadata, merge it and push a matching `vX.Y.Z` tag. The [release workflow](.github/workflows/release.yml) builds the packages, requires passing CI on `main` for the same commit and publishes checksummed artifacts.
 

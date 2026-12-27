@@ -14,8 +14,9 @@ on:
       - .github/actions/**
       - .github/workflows/snapshots.yml
   schedule:
-    # GitHub drops caches that nobody used for a week.
-    - cron: '17 3 * * */2'
+    # On Mondays right before Dependabot. GitHub drops caches that nobody used
+    # for a week, so they are also used on Thursdays.
+    - cron: '17 3 * * 1,4'
   workflow_dispatch:
 permissions:
   contents: read

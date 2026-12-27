@@ -1,34 +1,38 @@
 version: 2
 multi-ecosystem-groups:
-  # The Rust overlay in flake.lock has to know the compiler version that
-  # rust-toolchain.toml asks for, so both move in one pull request.
-  toolchain:
+  # One pull request, because the Rust overlay in flake.lock has to know the
+  # compiler in rust-toolchain.toml. snapshots.yml compiles the same versions
+  # shortly before, so that CI for the pull request stays fast.
+  dependencies:
     schedule:
       interval: weekly
       day: monday
+      time: '05:00'
+      timezone: Etc/UTC
 updates:
+  - package-ecosystem: cargo
+    directory: /
+    patterns: ['*']
+    allow:
+      - dependency-type: all
+    cooldown:
+      default-days: 3
+    multi-ecosystem-group: dependencies
   - package-ecosystem: rust-toolchain
     directory: /
     patterns: ['*']
-    multi-ecosystem-group: toolchain
+    multi-ecosystem-group: dependencies
   - package-ecosystem: nix
     directory: /
     patterns: ['*']
-    multi-ecosystem-group: toolchain
-  - package-ecosystem: cargo
-    directory: /
-    schedule:
-      interval: weekly
-      day: monday
-    groups:
-      # GPUI crates only build together.
-      crates:
-        patterns: ['*']
+    multi-ecosystem-group: dependencies
   - package-ecosystem: github-actions
     directories: [/, /.github/actions/*]
     schedule:
       interval: weekly
       day: monday
+      time: '05:00'
+      timezone: Etc/UTC
     groups:
       actions:
         patterns: ['*']
