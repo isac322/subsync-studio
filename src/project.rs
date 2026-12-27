@@ -148,13 +148,16 @@ impl Settings {
             .join("settings.json"))
     }
     pub fn load() -> Result<Self> {
-        let path = Self::path()?;
-        let bytes = match fs::read(&path) {
-            Ok(data) => data,
+        Self::read(&Self::path()?)
+    }
+    fn read(path: &Path) -> Result<Self> {
+        let bytes = match fs::read(path) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(err) => return Err(err.into()),
+            result => result
+                .with_context(|| format!("설정 파일을 읽을 수 없습니다: {}", path.display()))?,
         };
-        Ok(serde_json::from_slice(&bytes)?)
+        serde_json::from_slice(&bytes)
+            .with_context(|| format!("설정 파일이 손상되었습니다: {}", path.display()))
     }
     pub fn save(&self) -> Result<()> {
         if self.meta.language.is_empty()
@@ -206,6 +209,27 @@ mod tests {
         assert!(files[2].video.is_none());
         assert_eq!(Files::batch(&[v, s, v2, s2]).0, files[..2]);
         assert!(Files::batch(&[orphan, other]).0[0].complete());
+        Ok(())
+    }
+    #[test]
+    fn broken_settings_name_the_file_without_parser_output() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.json");
+        assert_eq!(Settings::read(&path)?.suffix, ".ko");
+        for text in ["", "{\"suffix\": ", "{\"parallel_limit\": \"many\"}"] {
+            fs::write(&path, text)?;
+            let error = Settings::read(&path).expect_err("broken settings must be reported");
+            assert_eq!(
+                error.to_string(),
+                format!("설정 파일이 손상되었습니다: {}", path.display())
+            );
+        }
+        // A folder cannot be read as a file, even by root.
+        let error = Settings::read(dir.path()).expect_err("a folder is not a settings file");
+        assert_eq!(
+            error.to_string(),
+            format!("설정 파일을 읽을 수 없습니다: {}", dir.path().display())
+        );
         Ok(())
     }
     #[test]

@@ -1400,7 +1400,7 @@ impl Render for Studio {
                             .bg(rgb(SURFACE))
                             .gap_3()
                             .max_w(px(625.))
-                            .child(div().min_w_0().truncate().child(msg))
+                            .child(div().min_w_0().line_clamp(3).text_ellipsis().child(msg))
                             .child(tool("notice", Symbol::X, "닫기").on_click(cx.listener(
                                 |a, _, _, cx| {
                                     a.notice = None;

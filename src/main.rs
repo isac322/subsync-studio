@@ -72,7 +72,7 @@ impl Studio {
         let error = settings
             .as_ref()
             .err()
-            .map(|e| format!("설정 불러오기 실패 · {e}"));
+            .map(|e| format!("기본 설정을 사용합니다. {e}"));
         let mut app = Self {
             prefs: settings.unwrap_or_default(),
             editor: None,
