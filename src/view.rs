@@ -922,6 +922,53 @@ impl Studio {
                 }),
             )
     }
+    /// Follows the pointer across the whole window, even over elements that block the mouse.
+    fn track_pointer(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let view = cx.weak_entity();
+        canvas(
+            |_, _, _| (),
+            move |_, _, w, _| {
+                let released = view.clone();
+                w.on_mouse_event(move |ev: &MouseMoveEvent, phase, w, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    // GPUI ignores the pointer after a key press until the mouse moves, but a file
+                    // dragged in from another window does not count as a move.
+                    if cx.has_active_drag() && w.last_input_was_keyboard() {
+                        let ev = ev.clone();
+                        w.defer(cx, move |w, cx| {
+                            w.dispatch_event(PlatformInput::MouseMove(ev), cx);
+                        });
+                    }
+                    let _ = view.update(cx, |a, cx| {
+                        if a.seeking || a.volume_drag {
+                            if ev.pressed_button == Some(MouseButton::Left) {
+                                a.slide(ev.position.x);
+                            } else {
+                                a.seeking = false;
+                                a.volume_drag = false;
+                            }
+                            cx.notify();
+                        }
+                    });
+                });
+                w.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture && ev.button == MouseButton::Left {
+                        let _ = released.update(cx, |a, cx| {
+                            if a.seeking || a.volume_drag {
+                                a.seeking = false;
+                                a.volume_drag = false;
+                                cx.notify();
+                            }
+                        });
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_full()
+    }
     fn transport(&self, e: &Entry, cx: &mut Context<Self>) -> Div {
         let seconds = e.media.as_ref().unwrap().duration_ms as f64 / 1000.;
         let mut controls = row()
@@ -1306,41 +1353,15 @@ impl Render for Studio {
             .track_focus(&self.workspace_focus)
             .capture_key_down(cx.listener(|a, ev, w, cx| a.keys(ev, w, cx)))
             .on_mouse_move(cx.listener(|a, ev: &MouseMoveEvent, _, cx| {
-                if a.seeking || a.volume_drag {
-                    if ev.pressed_button == Some(MouseButton::Left) {
-                        a.slide(ev.position.x);
-                    } else {
-                        a.seeking = false;
-                        a.volume_drag = false;
-                    }
-                }
                 if ev.position != a.last_pointer {
                     a.last_pointer = ev.position;
                     if a.playing {
                         a.controls_seen = Instant::now();
-                    }
-                    if a.playing || a.seeking || a.volume_drag {
                         cx.notify();
                     }
                 }
             }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|a, _, _, cx| {
-                    if a.seeking || a.volume_drag {
-                        a.seeking = false;
-                        a.volume_drag = false;
-                        cx.notify();
-                    }
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|a, _, _, _| {
-                    a.seeking = false;
-                    a.volume_drag = false;
-                }),
-            )
+            .child(self.track_pointer(cx))
             .drag_over::<ExternalPaths>(|d, _, _, _| d.border_2().border_color(rgb(ACCENT)))
             .on_drop(cx.listener(|a, paths: &ExternalPaths, w, cx| {
                 if a.editor.is_none() && !a.confirm_close {
@@ -1369,6 +1390,7 @@ impl Render for Studio {
                     .justify_center()
                     .child(
                         row()
+                            .occlude()
                             .rounded(px(8.))
                             .border_1()
                             .border_color(rgb(BORDER))

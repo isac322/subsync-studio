@@ -525,6 +525,9 @@ impl Studio {
     }
     fn play(&mut self, play: bool) {
         self.controls_seen = Instant::now();
+        if play && self.player.as_ref().is_some_and(Player::ended) {
+            self.seek(0.);
+        }
         if let Some(p) = &mut self.player {
             p.play(play);
             self.playing = play;

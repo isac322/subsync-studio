@@ -26,19 +26,25 @@ struct Snapshot {
     decoder: Option<Decoder>,
     position: f64,
     playing: bool,
+    ended: bool,
+    /// The latest play and seek requests this state reflects.
+    plays: u64,
+    seeks: u64,
 }
 
+/// Play and seek requests carry a number that the worker reports back once they take effect.
+#[derive(Clone, Copy)]
 enum Control {
-    Play(bool),
-    Seek(f64),
+    Play(bool, u64),
+    Seek(f64, u64),
     Volume(f64),
     Delay(f64),
 }
 
 #[derive(Default)]
 struct Controls {
-    play: Option<bool>,
-    seek: Option<f64>,
+    play: Option<Control>,
+    seek: Option<Control>,
     volume: Option<f64>,
     delay: Option<f64>,
 }
@@ -46,8 +52,8 @@ struct Controls {
 impl Controls {
     fn set(&mut self, control: Control) {
         match control {
-            Control::Play(value) => self.play = Some(value),
-            Control::Seek(value) => self.seek = Some(value),
+            Control::Play(..) => self.play = Some(control),
+            Control::Seek(..) => self.seek = Some(control),
             Control::Volume(value) => self.volume = Some(value),
             Control::Delay(value) => self.delay = Some(value),
         }
@@ -62,10 +68,10 @@ impl Controls {
                 .then(|| self.delay.take().map(Control::Delay))
                 .flatten(),
             (busy & Request::Seek.bit() == 0)
-                .then(|| self.seek.take().map(Control::Seek))
+                .then(|| self.seek.take())
                 .flatten(),
             (busy & Request::Pause.bit() == 0)
-                .then(|| self.play.take().map(Control::Play))
+                .then(|| self.play.take())
                 .flatten(),
         ]
         .into_iter()
@@ -82,6 +88,9 @@ pub struct Player {
     decoder: Decoder,
     position: f64,
     playing: bool,
+    ended: bool,
+    plays: u64,
+    seeks: u64,
 }
 
 impl Player {
@@ -137,16 +146,24 @@ impl Player {
             decoder: Cow::Borrowed(DECODER_PENDING),
             position: 0.0,
             playing: false,
+            ended: false,
+            plays: 0,
+            seeks: 0,
         })
     }
 
     pub fn play(&mut self, playing: bool) {
-        self.send(Control::Play(playing));
+        self.plays += 1;
+        self.playing = playing;
+        self.send(Control::Play(playing, self.plays));
     }
 
     pub fn seek(&mut self, seconds: f64) {
         if seconds.is_finite() {
-            self.send(Control::Seek(seconds.max(0.0)));
+            self.seeks += 1;
+            self.position = seconds.max(0.0);
+            self.ended = false;
+            self.send(Control::Seek(self.position, self.seeks));
         }
     }
 
@@ -165,8 +182,15 @@ impl Player {
     pub fn tick(&mut self) -> Result<Option<Frame>> {
         match self.latest.try_lock() {
             Ok(mut latest) => {
-                self.position = latest.position;
-                self.playing = latest.playing;
+                // Until a request takes effect, keep showing what was asked for. Otherwise the
+                // next relative seek or toggle would start from the old state.
+                if latest.seeks == self.seeks {
+                    self.position = latest.position;
+                    self.ended = latest.ended;
+                }
+                if latest.plays == self.plays {
+                    self.playing = latest.playing;
+                }
                 if let Some(decoder) = latest.decoder.take() {
                     self.decoder = decoder;
                 }
@@ -186,6 +210,10 @@ impl Player {
 
     pub fn playing(&self) -> bool {
         self.playing
+    }
+
+    pub fn ended(&self) -> bool {
+        self.ended
     }
 
     pub fn decoder(&self) -> &str {
@@ -269,6 +297,7 @@ const EVENT_SET_PROPERTY_REPLY: c_int = 4;
 const EVENT_COMMAND_REPLY: c_int = 5;
 const EVENT_END_FILE: c_int = 7;
 const EVENT_FILE_LOADED: c_int = 8;
+const EVENT_PLAYBACK_RESTART: c_int = 21;
 const EVENT_PROPERTY_CHANGE: c_int = 22;
 const EVENT_QUEUE_OVERFLOW: c_int = 24;
 const END_FILE_ERROR: c_int = 4;
@@ -566,11 +595,11 @@ impl Core {
 
     fn control(&self, control: Control) -> Result<Request> {
         let request = match control {
-            Control::Play(play) => {
+            Control::Play(play, _) => {
                 self.set(c"pause", FORMAT_FLAG, c_int::from(!play), Request::Pause)?;
                 Request::Pause
             }
-            Control::Seek(seconds) => {
+            Control::Seek(seconds, _) => {
                 let target = CString::new(seconds.to_string()).unwrap();
                 self.command([c"seek", &target, c"absolute+exact"], Request::Seek)?;
                 Request::Seek
@@ -599,6 +628,10 @@ impl Core {
         let mut eof = false;
         let mut ready = false;
         let mut busy = 0_u64;
+        let (mut plays, mut seeks) = (0, 0);
+        let mut play_sent = None;
+        let mut seek_sent = None;
+        let mut restarted = false;
         loop {
             if input.lock().unwrap().is_none() {
                 return Ok(());
@@ -628,6 +661,13 @@ impl Core {
                         busy &= !(1 << event.userdata);
                         self.api
                             .check(event.error, Request::failure(event.userdata))?;
+                        if event.userdata == Request::Pause as u64
+                            && let Some((play, id)) = play_sent.take()
+                        {
+                            paused = !play;
+                            plays = id;
+                            changed = true;
+                        }
                         if event.id == EVENT_COMMAND_REPLY
                             && event.userdata == Request::Subtitle as u64
                         {
@@ -635,6 +675,7 @@ impl Core {
                             changed = true;
                         }
                     }
+                    EVENT_PLAYBACK_RESTART => restarted = true,
                     EVENT_PROPERTY_CHANGE => {
                         let property = unsafe { &*event.data.cast::<EventProperty>() };
                         match (event.userdata, property.format) {
@@ -666,6 +707,16 @@ impl Core {
                 }
             }
 
+            // A seek is done once mpv has accepted it and shows the new position.
+            if restarted
+                && busy & Request::Seek.bit() == 0
+                && let Some((target, id)) = seek_sent.take()
+            {
+                position = target;
+                seeks = id;
+                changed = true;
+            }
+
             if ready {
                 let pending = {
                     let mut input = input.lock().unwrap();
@@ -675,6 +726,14 @@ impl Core {
                     controls.take_ready(busy)
                 };
                 for control in pending {
+                    match control {
+                        Control::Play(play, id) => play_sent = Some((play, id)),
+                        Control::Seek(target, id) => {
+                            seek_sent = Some((target, id));
+                            restarted = false;
+                        }
+                        Control::Volume(_) | Control::Delay(_) => {}
+                    }
                     busy |= self.control(control)?.bit();
                 }
             }
@@ -699,6 +758,9 @@ impl Core {
                 let mut state = latest.lock().unwrap();
                 state.position = position;
                 state.playing = ready && !paused && !eof;
+                state.ended = eof;
+                state.plays = plays;
+                state.seeks = seeks;
                 if decoder.is_some() {
                     state.decoder = decoder;
                 }
@@ -779,15 +841,15 @@ mod tests {
     #[test]
     fn busy_seek_keeps_only_the_latest_target_without_blocking_volume() {
         let mut controls = Controls::default();
-        for target in 0..10_000 {
-            controls.set(Control::Seek(f64::from(target)));
+        for target in 0..10_000_u32 {
+            controls.set(Control::Seek(f64::from(target), target.into()));
         }
         controls.set(Control::Volume(45.0));
         let mut ready = controls.take_ready(Request::Seek.bit());
         assert!(matches!(ready.next(), Some(Control::Volume(45.0))));
         assert!(ready.next().is_none());
         let mut ready = controls.take_ready(0);
-        assert!(matches!(ready.next(), Some(Control::Seek(9999.0))));
+        assert!(matches!(ready.next(), Some(Control::Seek(9999.0, 9999))));
         assert!(ready.next().is_none());
     }
 
@@ -908,7 +970,11 @@ mod tests {
         assert!(pixels[3..].iter().step_by(4).all(|&alpha| alpha == 255));
         assert!(!player.playing());
 
-        player.seek(0.7);
+        // A requested position counts at once, so quick relative seeks add up.
+        for _ in 0..7 {
+            player.tick()?;
+            player.seek(player.position() + 0.1);
+        }
         frame_at(&mut player, 0.7, true)?;
         player.delay(1.4);
         frame_at(&mut player, 0.7, false)?;
@@ -928,6 +994,14 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(10));
         }
+        while !player.ended() {
+            player.tick()?;
+            assert!(Instant::now() < deadline, "the end was not reported");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!player.playing());
+        player.seek(0.0);
+        assert!(!player.ended());
         Ok(())
     }
 
