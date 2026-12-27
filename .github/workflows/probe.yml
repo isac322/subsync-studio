@@ -1,0 +1,40 @@
+name: probe
+on:
+  push:
+    branches: ['ci/fast']
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./.github/actions/linux
+        with: {profile: dev}
+      - run: |
+          t() { local s=$(date +%s%N); "$@" > /tmp/o 2>&1; echo "T $(( ($(date +%s%N)-s)/1000000 ))ms :: ${*:0:9}" | cut -c1-200; }
+          drop() { sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null; }
+          R=$HOME/linux/root; L=.github/ci/linux.sh
+          t $L run true; t $L run true
+          t $L run cargo build --locked --profile dev -p anyhow
+          t $L run cargo test --locked --no-run; tail -2 /tmp/o
+          t $L run cargo test --locked --no-run
+          sudo mkdir -p $R/proc $R/dev $R$PWD
+          sudo mount --bind /proc $R/proc; sudo mount --rbind /dev $R/dev; sudo mount --bind $PWD $R$PWD
+          ch() { sudo chroot $R env -i HOME=/root CARGO_HOME=/deps/cargo CARGO_TARGET_DIR=/deps/target CARGO_INCREMENTAL=0 RUSTUP_HOME=/opt/rustup PATH=/opt/rustup/bin:/usr/bin:/bin sh -c "cd $PWD && $1"; }
+          t ch true
+          t ch "cargo test --locked --no-run"
+          drop; t ch "cargo test --locked --no-run"; tail -1 /tmp/o
+          du -sh $R/deps/cargo $R/deps/target; sudo find $R/deps | wc -l
+          try() { local n=$1; shift; t sudo mksquashfs $R/deps /tmp/$n.sqfs -noappend -quiet -no-progress "$@"; ls -l /tmp/$n.sqfs | awk '{print $5}'; sudo umount $R/deps; sudo rm -rf /tmp/$n; mkdir -p /tmp/$n/{l,u,w}; sudo mount -t squashfs -o loop,ro${M:+,$M} /tmp/$n.sqfs /tmp/$n/l; sudo mount -t overlay overlay -o lowerdir=/tmp/$n/l,upperdir=/tmp/$n/u,workdir=/tmp/$n/w $R/deps; drop; t ch "cargo test --locked --no-run"; tail -1 /tmp/o; sudo touch src/main.rs; t ch "cargo test --locked --no-run"; drop; t sh -c "sudo cp -r $R/deps/cargo/registry/src /tmp/cp-$n"; sudo rm -rf /tmp/cp-$n; }
+          try zstd6 -comp zstd -Xcompression-level 6
+          try nofrag -comp zstd -Xcompression-level 6 -no-fragments
+          M=threads=multi try multi -comp zstd -Xcompression-level 6 -no-fragments
+          M=threads=multi try lz4 -comp lz4 -no-fragments
+          M=threads=multi try b1m -comp zstd -Xcompression-level 6 -b 1M
+          uname -r; modinfo erofs | head -2
+  arm:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - run: |
+          sudo apt-get update -qq; sudo apt-get install -qq -y --no-install-recommends pkg-config libfontconfig1-dev libfreetype-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libx11-xcb-dev libasound2-dev libssl-dev libzstd-dev >/dev/null
+          cargo fetch --locked; time cargo clippy --locked --all-targets --target-dir /tmp/a 2>&1 | tail -1;  time cargo test --locked --no-run --target-dir /tmp/c 2>&1 | tail -1
