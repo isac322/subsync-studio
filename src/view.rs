@@ -1080,32 +1080,39 @@ impl Studio {
         } else if visible {
             area = area.child(
                 row()
-                    .id("transport-hover")
                     .absolute()
                     .left_3()
                     .right_3()
                     .top(px(15.))
                     .justify_center()
-                    .on_hover(cx.listener(|a, inside: &bool, _, cx| {
-                        a.controls_hover = *inside;
-                        a.controls_seen = Instant::now();
-                        cx.notify();
-                    }))
-                    .child(self.transport(e, cx).when(self.prefs.motion, |d| {
-                        d.opacity(
-                            if self.playing
-                                && !self.controls_hover
-                                && !self.seeking
-                                && !self.volume_drag
-                            {
-                                ((IDLE.as_secs_f32() - self.controls_seen.elapsed().as_secs_f32())
-                                    / 0.22)
-                                    .clamp(0., 1.)
-                            } else {
-                                1.
-                            },
-                        )
-                    })),
+                    .child(
+                        self.transport(e, cx)
+                            .id("transport")
+                            // The picture underneath toggles playback on click, which would undo
+                            // the play button.
+                            .occlude()
+                            .on_hover(cx.listener(|a, inside: &bool, _, cx| {
+                                a.controls_hover = *inside;
+                                a.controls_seen = Instant::now();
+                                cx.notify();
+                            }))
+                            .when(self.prefs.motion, |d| {
+                                d.opacity(
+                                    if self.playing
+                                        && !self.controls_hover
+                                        && !self.seeking
+                                        && !self.volume_drag
+                                    {
+                                        ((IDLE.as_secs_f32()
+                                            - self.controls_seen.elapsed().as_secs_f32())
+                                            / 0.22)
+                                            .clamp(0., 1.)
+                                    } else {
+                                        1.
+                                    },
+                                )
+                            }),
+                    ),
             );
         }
         area
