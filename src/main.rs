@@ -478,7 +478,6 @@ impl Studio {
             cx.notify();
         }
         if let Some(p) = &mut self.player {
-            let checking = p.decoder() == "확인 중";
             match p.tick() {
                 Ok(next) => {
                     if let Some((bytes, width, height)) = next
@@ -490,10 +489,7 @@ impl Studio {
                         }
                         cx.notify();
                     }
-                    if checking != (p.decoder() == "확인 중")
-                        || (p.position() - entry.position).abs() > 0.05
-                        || self.playing != p.playing()
-                    {
+                    if (p.position() - entry.position).abs() > 0.05 || self.playing != p.playing() {
                         entry.position = p.position();
                         self.playing = p.playing();
                         cx.notify();
