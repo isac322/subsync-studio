@@ -1,5 +1,6 @@
+use crate::model::Cue;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 const EBML: u32 = 0x1a45dfa3;
@@ -7,6 +8,7 @@ const SEGMENT: u32 = 0x18538067;
 const SEEK_HEAD: u32 = 0x114d9b74;
 const INFO: u32 = 0x1549a966;
 const CUES: u32 = 0x1c53bb6b;
+const TAGS: u32 = 0x1254c367;
 const CLUSTER: u32 = 0x1f43b675;
 const VOID: u32 = 0xec;
 const CRC32: u32 = 0xbf;
@@ -21,10 +23,97 @@ pub fn starts(video: &Path, track_number: u64) -> Option<Vec<i64>> {
     indexed_starts(&mut file, len, track_number)
 }
 
-fn indexed_starts(file: &mut (impl Read + Seek), len: u64, track: u64) -> Option<Vec<i64>> {
-    if track == 0 {
+/// Reads the indexed SRT cues of a Matroska TrackNumber, touching only the blocks that hold them.
+pub fn subtitles(video: &Path, track_number: u64) -> Option<Vec<Cue>> {
+    let file = File::open(video).ok()?;
+    let len = file.metadata().ok()?.len();
+    let mut file = BufReader::new(file);
+    let index = read_index(&mut file, len)?;
+    cue_positions(
+        &index.cues,
+        track_number,
+        index.segment.end - index.segment.start,
+    )?
+    .into_iter()
+    .map(|(_, position)| subtitle(&mut file, &index, position))
+    .collect()
+}
+
+fn subtitle(file: &mut (impl Read + Seek), index: &Index, position: Position) -> Option<Cue> {
+    let segment = index.segment;
+    let cluster = read_at(
+        file,
+        segment.start.checked_add(position.cluster)?,
+        segment.end,
+        false,
+    )?;
+    if cluster.id != CLUSTER {
         return None;
     }
+    let time = leading_element(file, cluster, 0xe7)?;
+    let time = uint(&body(file, time, 8)?)?;
+    let group = read_at(
+        file,
+        cluster.start.checked_add(position.relative?)?,
+        cluster.end,
+        false,
+    )?;
+    if group.id != 0xa0 {
+        return None;
+    }
+    let group = body(file, group, METADATA_LIMIT)?;
+    let mut fields = group.as_slice();
+    let (mut block, mut duration) = (None, None);
+    while !fields.is_empty() {
+        let (id, value) = next(&mut fields)?;
+        match id {
+            0xa1 => set(&mut block, value)?,
+            0x9b => set(&mut duration, uint(value)?)?,
+            _ => (),
+        }
+    }
+    let mut block = block?;
+    let (track, _) = vint(&mut block, 8, true)?;
+    let (&[high, low, flags], text) = block.split_first_chunk::<3>()?;
+    // Lacing packs several frames into one block, which subtitles never need.
+    if track != position.track || flags & 0x06 != 0 {
+        return None;
+    }
+    let start = time.checked_add_signed(i64::from(i16::from_be_bytes([high, low])))?;
+    Some(Cue {
+        start: milliseconds(start, index.scale)?,
+        end: milliseconds(start.checked_add(duration?)?, index.scale)?,
+        text: std::str::from_utf8(text).ok()?.replace("\r\n", "\n"),
+    })
+}
+
+fn milliseconds(ticks: u64, scale: u64) -> Option<i64> {
+    let ns = u128::from(ticks) * u128::from(scale);
+    i64::try_from(ns.checked_add(500_000)? / 1_000_000).ok()
+}
+
+struct Index {
+    segment: Element,
+    scale: u64,
+    cues: Vec<u8>,
+}
+
+fn indexed_starts(file: &mut (impl Read + Seek), len: u64, track: u64) -> Option<Vec<i64>> {
+    let index = read_index(file, len)?;
+    cue_starts(
+        &index.cues,
+        track,
+        index.scale,
+        index.segment.end - index.segment.start,
+    )
+}
+
+fn read_index(file: &mut (impl Read + Seek), len: u64) -> Option<Index> {
+    let segment = read_segment(file, len)?;
+    segment_index(file, segment)
+}
+
+fn read_segment(file: &mut (impl Read + Seek), len: u64) -> Option<Element> {
     let mut ebml = read_at(file, 0, len, false)?;
     if ebml.id != EBML {
         return None;
@@ -44,7 +133,7 @@ fn indexed_starts(file: &mut (impl Read + Seek), len: u64, track: u64) -> Option
     for _ in 0..HEADER_LIMIT {
         ebml = read_at(file, ebml.end, len, true)?;
         match ebml.id {
-            SEGMENT => return segment_starts(file, ebml, track),
+            SEGMENT => return Some(ebml),
             VOID | CRC32 => (),
             _ => return None,
         }
@@ -52,7 +141,7 @@ fn indexed_starts(file: &mut (impl Read + Seek), len: u64, track: u64) -> Option
     None
 }
 
-fn segment_starts(file: &mut (impl Read + Seek), segment: Element, track: u64) -> Option<Vec<i64>> {
+fn segment_index(file: &mut (impl Read + Seek), segment: Element) -> Option<Index> {
     let mut targets = SeekTargets::default();
     if let Some(head) = leading_element(file, segment, SEEK_HEAD) {
         targets.read(&body(file, head, METADATA_LIMIT)?, segment)?;
@@ -81,17 +170,16 @@ fn segment_starts(file: &mut (impl Read + Seek), segment: Element, track: u64) -
     if cues.id != CUES || info.id != INFO {
         return None;
     }
-    let scale = timestamp_scale(&body(file, info, METADATA_LIMIT)?)?;
-    cue_starts(
-        &body(file, cues, CUES_LIMIT)?,
-        track,
-        scale,
-        segment.end - segment.start,
-    )
+    Some(Index {
+        segment,
+        scale: timestamp_scale(&body(file, info, METADATA_LIMIT)?)?,
+        cues: body(file, cues, CUES_LIMIT)?,
+    })
 }
 
 #[derive(Default)]
 struct SeekTargets {
+    tags: Option<u64>,
     info: Option<u64>,
     cues: Option<u64>,
     second_head: Option<u64>,
@@ -125,6 +213,7 @@ impl SeekTargets {
                 return None;
             }
             match target? {
+                TAGS => set(&mut self.tags, position)?,
                 INFO => set(&mut self.info, position)?,
                 CUES => set(&mut self.cues, position)?,
                 SEEK_HEAD => set(&mut self.second_head, position)?,
@@ -133,6 +222,71 @@ impl SeekTargets {
         }
         Some(())
     }
+}
+
+/// Older mkvmerge versions write statistics but omit them from JSON identification.
+/// Read the muxer's independent count, never the number of index entries.
+pub fn frame_count(video: &Path, uid: u64) -> Option<usize> {
+    let mut file = File::open(video).ok()?;
+    let len = file.metadata().ok()?.len();
+    let segment = read_segment(&mut file, len)?;
+    let head = leading_element(&mut file, segment, SEEK_HEAD)?;
+    let mut targets = SeekTargets::default();
+    targets.read(&body(&mut file, head, METADATA_LIMIT)?, segment)?;
+    let tags = read_at(&mut file, targets.tags?, segment.end, false)?;
+    if tags.id != TAGS || uid == 0 {
+        return None;
+    }
+    track_count(&body(&mut file, tags, METADATA_LIMIT)?, uid)
+}
+
+fn track_count(mut tags: &[u8], uid: u64) -> Option<usize> {
+    let mut count = None;
+    while !tags.is_empty() {
+        let (id, mut tag) = next(&mut tags)?;
+        if id != 0x7373 {
+            continue;
+        }
+        let mut track = None;
+        let mut frames = None;
+        while !tag.is_empty() {
+            let (id, mut fields) = next(&mut tag)?;
+            match id {
+                0x63c0 => {
+                    while !fields.is_empty() {
+                        let (field, value) = next(&mut fields)?;
+                        if field == 0x63c5 {
+                            set(&mut track, uint(value)?)?;
+                        }
+                    }
+                }
+                0x67c8 => {
+                    let (mut name, mut text) = (None, None);
+                    while !fields.is_empty() {
+                        let (field, value) = next(&mut fields)?;
+                        match field {
+                            0x45a3 => set(&mut name, value)?,
+                            0x4487 => set(&mut text, value)?,
+                            _ => (),
+                        }
+                    }
+                    if name == Some(b"NUMBER_OF_FRAMES".as_slice()) {
+                        set(
+                            &mut frames,
+                            std::str::from_utf8(text?).ok()?.parse::<usize>().ok()?,
+                        )?;
+                    }
+                }
+                _ => (),
+            }
+        }
+        if track == Some(uid)
+            && let Some(n) = frames
+        {
+            set(&mut count, n)?;
+        }
+    }
+    count
 }
 
 fn timestamp_scale(mut fields: &[u8]) -> Option<u64> {
@@ -146,22 +300,41 @@ fn timestamp_scale(mut fields: &[u8]) -> Option<u64> {
     Some(scale.unwrap_or(1_000_000)).filter(|scale| *scale != 0)
 }
 
-fn cue_starts(mut entries: &[u8], track: u64, scale: u64, segment_size: u64) -> Option<Vec<i64>> {
-    let mut starts = Vec::new();
+fn cue_starts(entries: &[u8], track: u64, scale: u64, segment_size: u64) -> Option<Vec<i64>> {
+    let mut starts = cue_positions(entries, track, segment_size)?
+        .into_iter()
+        .map(|(time, _)| milliseconds(time, scale))
+        .collect::<Option<Vec<_>>>()?;
+    starts.sort_unstable();
+    starts.dedup();
+    Some(starts)
+}
+
+/// Lists a track's index entries in file order, or `None` if it has none.
+fn cue_positions(
+    mut entries: &[u8],
+    track: u64,
+    segment_size: u64,
+) -> Option<Vec<(u64, Position)>> {
+    let mut positions = Vec::new();
     while !entries.is_empty() {
         let (id, mut fields) = next(&mut entries)?;
         if id != 0xbb {
             continue;
         }
         let mut timestamp = None;
-        let (mut has_position, mut selected) = (false, false);
+        let mut has_position = false;
+        let first = positions.len();
         while !fields.is_empty() {
             let (id, value) = next(&mut fields)?;
             match id {
                 0xb3 => set(&mut timestamp, uint(value)?)?,
                 0xb7 => {
                     has_position = true;
-                    selected |= cue_track(value, segment_size)? == track;
+                    let position = cue_position(value, segment_size)?;
+                    if position.track == track {
+                        positions.push((0, position));
+                    }
                 }
                 _ => (),
             }
@@ -170,27 +343,37 @@ fn cue_starts(mut entries: &[u8], track: u64, scale: u64, segment_size: u64) -> 
         if !has_position {
             return None;
         }
-        if selected {
-            let ns = u128::from(timestamp) * u128::from(scale);
-            starts.push(i64::try_from(ns.checked_add(500_000)? / 1_000_000).ok()?);
+        // The timestamp may follow the positions it applies to.
+        for (time, _) in &mut positions[first..] {
+            *time = timestamp;
         }
     }
-    starts.sort_unstable();
-    starts.dedup();
-    (!starts.is_empty()).then_some(starts)
+    (!positions.is_empty()).then_some(positions)
 }
 
-fn cue_track(mut fields: &[u8], segment_size: u64) -> Option<u64> {
-    let (mut track, mut cluster) = (None, None);
+#[derive(Clone, Copy)]
+struct Position {
+    track: u64,
+    cluster: u64,
+    relative: Option<u64>,
+}
+
+fn cue_position(mut fields: &[u8], segment_size: u64) -> Option<Position> {
+    let (mut track, mut cluster, mut relative) = (None, None, None);
     while !fields.is_empty() {
         let (id, value) = next(&mut fields)?;
         match id {
             0xf7 => set(&mut track, uint(value)?)?,
             0xf1 => set(&mut cluster, uint(value)?)?,
+            0xf0 => set(&mut relative, uint(value)?)?,
             _ => (),
         }
     }
-    track.filter(|track| *track != 0 && cluster.is_some_and(|pos| pos < segment_size))
+    Some(Position {
+        track: track.filter(|track| *track != 0)?,
+        cluster: cluster.filter(|position| *position < segment_size)?,
+        relative,
+    })
 }
 
 #[derive(Clone, Copy)]

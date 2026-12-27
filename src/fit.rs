@@ -223,10 +223,10 @@ fn local_peaks(
                 }
             } else if peaks.len() < PEAKS {
                 peaks.push(anchor);
-            } else if let Some(weakest) = peaks.iter_mut().min_by_key(|peak| peak.votes) {
-                if votes > weakest.votes {
-                    *weakest = anchor;
-                }
+            } else if let Some(weakest) = peaks.iter_mut().min_by_key(|peak| peak.votes)
+                && votes > weakest.votes
+            {
+                *weakest = anchor;
             }
         }
     }

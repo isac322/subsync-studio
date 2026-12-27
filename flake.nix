@@ -1,16 +1,27 @@
 {
   description = "Subsync Studio, a subtitle synchronization app";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+  };
 
-  outputs = { nixpkgs, ... }:
+  outputs = { nixpkgs, rust-overlay, ... }:
     let
       system = "x86_64-linux";
-      pkgs = import nixpkgs { inherit system; };
+      pkgs = import nixpkgs {
+        inherit system;
+        overlays = [ rust-overlay.overlays.default ];
+      };
       inherit (pkgs) lib;
       inherit (import ./nix/dependencies.nix { inherit pkgs; })
         buildLibraries runtimeLibraryPath runtimeTools;
-      package = pkgs.rustPlatform.buildRustPackage {
+      toolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+      rustPlatform = pkgs.makeRustPlatform { cargo = toolchain; rustc = toolchain; };
+      package = rustPlatform.buildRustPackage {
         pname = "subsync-studio";
         version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
 
@@ -67,7 +78,7 @@
 
       devShells.${system}.default = pkgs.mkShell {
         inputsFrom = [ package ];
-        packages = [ pkgs.cargo pkgs.rustc pkgs.rustfmt pkgs.clippy ] ++ runtimeTools;
+        packages = [ toolchain ] ++ runtimeTools;
         shellHook = ''
           export LD_LIBRARY_PATH="${runtimeLibraryPath}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
         '';

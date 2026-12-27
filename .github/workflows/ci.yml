@@ -25,8 +25,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential pkg-config libfontconfig1-dev libfreetype-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libx11-xcb-dev libvulkan1 libmpv2 ffmpeg mkvtoolnix fonts-dejavu-core fonts-noto-cjk appstream desktop-file-utils rpm libasound2-dev libssl-dev libzstd-dev
-          rustup toolchain install 1.100.1 --profile minimal --component clippy,rustfmt
-          rustup override set 1.100.1
+          rustc --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           shared-key: linux-release
@@ -70,7 +69,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: DeterminateSystems/nix-installer-action@c8249a3f7a40404c74628cf4686960563414c544
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa
+        with:
+          source-tag: v3.25.0
       - run: nix build --no-write-lock-file -L .#subsync-studio
       - run: result/bin/subsync-studio --version
   release:

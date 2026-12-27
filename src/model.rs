@@ -46,7 +46,21 @@ pub struct Analysis {
     pub cues: Vec<Cue>,
     pub scale: f64,
     pub shift_ms: i64,
+    /// Places where the offset changes, when the subtitles follow another edit.
+    pub cuts: Vec<Cut>,
     pub residuals: Vec<i64>,
+}
+/// A difference between the video and the edit its subtitles were made for.
+#[derive(Clone, Debug)]
+pub struct Cut {
+    /// The end of the cue before the cut, in video time.
+    pub at: i64,
+    /// The offset that replaces the previous one.
+    pub shift_ms: i64,
+    /// Positive when the video has extra footage, negative when it lacks some.
+    pub change_ms: i64,
+    /// Lines from footage the video lacks, which have no place in it.
+    pub dropped: Vec<String>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]

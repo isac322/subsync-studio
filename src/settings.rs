@@ -1,13 +1,11 @@
 use crate::{
+    Studio,
     project::{AudioMode, Settings},
     view::*,
-    Studio,
 };
 use gpui::{prelude::*, *};
-use gpui_component::{
-    input::{Input, InputState},
-    IconName,
-};
+use gpui_component::input::{Input, InputState};
+use gpui_kit_assets::IconName;
 
 pub struct Editor {
     draft: Settings,
@@ -88,7 +86,14 @@ impl Editor {
         row()
             .gap_3()
             .child(div().w(px(145.)).child(title))
-            .child(div().flex_1().child(Input::new(&self.fields[i])))
+            .child(
+                div().flex_1().child(
+                    Input::new(&self.fields[i])
+                        .h(px(36.))
+                        .bg(rgb(0x121214))
+                        .rounded(px(6.)),
+                ),
+            )
             .when(i >= 4, |d| {
                 d.child(
                     tool(("browse", i), IconName::FolderOpen, "파일 찾기").on_click(cx.listener(
@@ -112,11 +117,11 @@ impl Editor {
             })
     }
     fn toggle(&self, i: usize, text: &'static str, enabled: bool, cx: &mut Context<Studio>) -> Div {
-        let knob =
-            div()
-                .size(px(18.))
-                .rounded_full()
-                .bg(rgb(if enabled { 0x251509 } else { 0xfafafa }));
+        let knob = div()
+            .size(px(16.))
+            .rounded_full()
+            .shadow_sm()
+            .bg(rgb(if enabled { 0x18181b } else { TEXT }));
         let knob = if self.draft.motion && self.last_toggle == Some(i) {
             knob.with_animation(
                 ("switch", i * 2 + usize::from(enabled)),
@@ -130,12 +135,12 @@ impl Editor {
         row().justify_between().child(text).child(
             row()
                 .id(("toggle", i))
-                .w(px(40.))
-                .h(px(24.))
-                .p(px(3.))
+                .w(px(36.))
+                .h(px(20.))
+                .p(px(2.))
                 .rounded_full()
                 .cursor_pointer()
-                .bg(rgb(if enabled { ACCENT } else { 0x56545c }))
+                .bg(rgb(if enabled { ACCENT } else { BORDER }))
                 .child(knob)
                 .on_click(cx.listener(move |a, _, _, cx| {
                     let editor = a.editor.as_mut().unwrap();
@@ -159,13 +164,13 @@ impl Editor {
     pub fn render(&self, load: &crate::load::Load, cx: &mut Context<Studio>) -> Div {
         let d = &self.draft;
         let pages = [
-            ("분석과 오디오", IconName::Settings2),
-            ("자막과 저장", IconName::BookOpen),
-            ("외부 도구", IconName::SquareTerminal),
-            ("작업 관리", IconName::GalleryVerticalEnd),
-            ("앱 정보", IconName::Info),
+            ("오디오", IconName::AudioLines),
+            ("자막", IconName::Captions),
+            ("도구", IconName::SquareTerminal),
+            ("일반", IconName::Settings),
+            ("정보", IconName::Info),
         ];
-        let mut body = col().gap_4().child(heading(pages[self.tab].0).mb_1());
+        let mut body = col().gap_4();
         match self.tab {
             0 => {
                 body = body
@@ -256,6 +261,7 @@ impl Editor {
                     .child(label(
                         "Space  재생·정지     ← →  5초 이동     ↑ ↓  작업 이동",
                     ))
+                    .child(label("Ctrl+B  작업 목록 표시 또는 숨기기"))
                     .child(label(
                         "Ctrl+,  설정     Delete  목록에서 제거     Ctrl+Q  종료",
                     ))
@@ -272,40 +278,69 @@ impl Editor {
                     );
             }
         }
-        let navigation = col()
-            .w(px(179.))
+        let navigation = group()
             .flex_none()
-            .p_3()
+            .mx_5()
+            .mt_5()
+            .justify_center()
             .gap_1()
-            .bg(rgb(0x1b1b20))
-            .children(pages.into_iter().enumerate().map(|(i, (t, icon))| {
-                nav(("tab", i), icon, t, i == self.tab).on_click(cx.listener(move |a, _, _, cx| {
-                    let editor = a.editor.as_mut().unwrap();
-                    editor.last_toggle = None;
-                    editor.tab = i;
-                    cx.notify();
-                }))
+            .children(pages.into_iter().enumerate().map(|(i, (title, icon))| {
+                col()
+                    .id(("tab", i))
+                    .flex_1()
+                    .h(px(53.))
+                    .gap_1()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgba(0))
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .text_color(rgb(MUTE))
+                    .when(i == self.tab, |r| {
+                        r.bg(rgb(BORDER))
+                            .border_color(rgba(HAIR))
+                            .text_color(rgb(TEXT))
+                            .shadow_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                    })
+                    .when(i != self.tab, |r| {
+                        r.hover(|s| s.bg(rgba(0xffffff0d)).text_color(rgb(TEXT)))
+                    })
+                    .child(glyph(icon, 17.))
+                    .child(title)
+                    .on_click(cx.listener(move |a, _, _, cx| {
+                        let editor = a.editor.as_mut().unwrap();
+                        editor.last_toggle = None;
+                        editor.tab = i;
+                        cx.notify();
+                    }))
             }));
         col()
-            .w(px(778.))
-            .h(px(526.))
-            .child(dialog_title("설정", IconName::Settings, cx))
+            .w(px(620.))
+            .h(px(504.))
+            .child(navigation)
             .child(
-                div().flex().flex_1().min_h_0().child(navigation).child(
-                    col()
-                        .id(("prefs-body", self.tab))
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_y_scroll()
-                        .p_6()
-                        .child(reveal(body, ("settings-page", self.tab), d.motion)),
-                ),
+                col()
+                    .id(("prefs-body", self.tab))
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_5()
+                    .child(reveal(body, ("settings", self.tab), d.motion)),
             )
             .when_some(self.error.clone(), |d, e| {
                 d.child(label(e).px_5().py_2().text_color(rgb(WARN)))
             })
             .child(
-                dialog_footer()
+                row()
+                    .h(px(62.))
+                    .flex_none()
+                    .px_5()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(rgba(0xffffff14))
                     .child(
                         quiet("reset", "기본값 복원").on_click(cx.listener(|a, _, w, cx| {
                             let mut editor = Editor::new(&Settings::default(), w, cx);

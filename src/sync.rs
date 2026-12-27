@@ -1,12 +1,13 @@
 use crate::{
-    media::{self, run_output, ReferenceTrack},
-    model::{Analysis, Audio, Cue, Media, Progress, Task, Tools},
+    media::{self, ReferenceTrack, run_output},
+    model::{Analysis, Audio, Cue, Cut, Media, Progress, Task, Tools},
 };
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use std::io::{BufReader, Read};
+use std::ops::Range;
 use std::path::Path;
 use std::process::{ChildStdout, Command};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use webrtc_vad::{SampleRate, Vad, VadMode};
 
 const FRAME_MS: i64 = 10;
@@ -15,6 +16,11 @@ const STEP_MS: i64 = 20;
 const MAX_RESIDUAL_MS: i64 = 300;
 const SEARCH_STEPS: usize = (2 * SEARCH_MS / STEP_MS + 1) as usize;
 const VOICE_WINDOW: usize = 24;
+const SAMPLE_PARTS: usize = 8;
+const SAMPLE_CUES: usize = 30;
+const LOCAL_MS: i64 = 2_000;
+const LOCAL_STEPS: usize = (2 * LOCAL_MS / STEP_MS + 1) as usize;
+const MAX_DECODERS: usize = 4;
 const UNCLEAR: &str = "구간별 시간차가 다르거나 음성 시작점이 불명확해 보정할 수 없습니다.";
 
 pub fn analyze(
@@ -52,42 +58,64 @@ pub fn analyze(
     };
     let times: Vec<_> = cues.iter().map(|c| c.start).collect();
     if media.duration_ms > 600_000 {
-        if let Some(reference) = selected
+        let indexed = selected
             .as_ref()
-            .and_then(|track| track.indexed_starts(video, media))
-        {
+            .and_then(|track| track.indexed_starts(video, media));
+        let mut fit = None;
+        if let Some(reference) = &indexed {
             progress(0.015, "자막 비교");
-            if let Some((scale, shift_ms)) = crate::fit::align(&times, &reference, cancel) {
+            if let Some((scale, shift_ms)) = crate::fit::align(&times, reference, cancel) {
                 let scale = (scale * 10_000_000.).round_ties_even() / 10_000_000.;
                 let corrected: Vec<_> = times
                     .iter()
                     .map(|&x| scaled(x, scale).saturating_add(shift_ms))
                     .collect();
-                if let Some(residuals) = verify_samples(
+                fit = verify_samples(
                     video,
                     audio,
                     media,
                     &corrected,
-                    &reference,
+                    reference,
                     tools,
                     Task { progress, cancel },
-                )? {
-                    correct_cues(&mut cues, scale, shift_ms, media.duration_ms)?;
+                )?
+                .map(|residuals| (scale, shift_ms, residuals));
+                if fit.is_none() {
                     check_cancel(cancel)?;
-                    progress(0.99, "분석 완료");
-                    return Ok((
-                        Analysis {
-                            cues,
-                            scale,
-                            shift_ms,
-                            residuals,
-                        },
-                        true,
-                    ));
+                    progress(0., "전체 분석");
                 }
+            }
+        }
+        // An unindexed reference needs the full pass, which extracts it alongside the audio.
+        if fit.is_none() && (selected.is_none() || indexed.is_some()) {
+            fit = sample_fit(
+                video,
+                audio,
+                media,
+                &times,
+                indexed.as_deref().unwrap_or_default(),
+                tools,
+                Task { progress, cancel },
+            )?;
+            if fit.is_none() {
                 check_cancel(cancel)?;
                 progress(0., "전체 분석");
             }
+        }
+        if let Some((scale, shift_ms, residuals)) = fit {
+            correct_cues(&mut cues, scale, shift_ms, media.duration_ms)?;
+            check_cancel(cancel)?;
+            progress(0.99, "분석 완료");
+            return Ok((
+                Analysis {
+                    cues,
+                    scale,
+                    shift_ms,
+                    cuts: Vec::new(),
+                    residuals,
+                },
+                indexed.is_some(),
+            ));
         }
     }
     check_cancel(cancel)?;
@@ -106,7 +134,34 @@ pub fn analyze(
     reference.sort_unstable();
     reference.dedup();
 
-    let (scale, shift_ms, residuals) = estimate(times, &voice, &reference, progress, cancel)?;
+    let (scale, shift_ms, residuals) =
+        match estimate(times.clone(), &voice, &reference, progress, cancel) {
+            Ok(fit) => fit,
+            Err(error) => {
+                check_cancel(cancel)?;
+                progress(0.97, "편집이 다른 구간 찾는 중");
+                let sections = split_fit(&times, &speech_rise(&voice), cancel);
+                check_cancel(cancel)?;
+                let Some(sections) = sections else {
+                    return Err(error);
+                };
+                let (cues, cuts) = correct_sections(cues, &sections, media.duration_ms)?;
+                progress(0.99, "자막 시간 보정 완료");
+                return Ok((
+                    Analysis {
+                        cues,
+                        scale: 1.0,
+                        shift_ms: sections[0].shift,
+                        cuts,
+                        residuals: sections
+                            .into_iter()
+                            .flat_map(|section| section.residuals)
+                            .collect(),
+                    },
+                    false,
+                ));
+            }
+        };
     correct_cues(&mut cues, scale, shift_ms, media.duration_ms)?;
     check_cancel(cancel)?;
     progress(0.99, "자막 시간 보정 완료");
@@ -115,6 +170,7 @@ pub fn analyze(
             cues,
             scale,
             shift_ms,
+            cuts: Vec::new(),
             residuals,
         },
         !reference.is_empty(),
@@ -134,6 +190,50 @@ fn correct_cues(cues: &mut [Cue], scale: f64, shift: i64, duration: i64) -> Resu
         }
     }
     Ok(())
+}
+
+/// Shifts each section by its own offset and removes the cues no section claims.
+fn correct_sections(
+    mut cues: Vec<Cue>,
+    sections: &[Section],
+    duration: i64,
+) -> Result<(Vec<Cue>, Vec<Cut>)> {
+    for section in sections {
+        correct_cues(
+            &mut cues[section.cues.clone()],
+            1.0,
+            section.shift,
+            duration,
+        )?;
+    }
+    let mut cuts = Vec::with_capacity(sections.len() - 1);
+    for pair in sections.windows(2) {
+        let (before, after) = (&pair[0], &pair[1]);
+        let next = cues[after.cues.start].start;
+        // Missing footage can end a cue early, but never reorders the ones that remain.
+        for cue in cues[before.cues.clone()].iter_mut().rev() {
+            if cue.end <= next {
+                break;
+            }
+            cue.end = next;
+        }
+        cuts.push(Cut {
+            at: cues[before.cues.end - 1].end,
+            shift_ms: after.shift,
+            change_ms: after.shift - before.shift,
+            dropped: cues[before.cues.end..after.cues.start]
+                .iter()
+                .map(|cue| cue.text.clone())
+                .collect(),
+        });
+    }
+    let mut index = 0;
+    cues.retain(|_| {
+        let kept = sections.iter().any(|section| section.cues.contains(&index));
+        index += 1;
+        kept
+    });
+    Ok((cues, cuts))
 }
 
 fn check_cancel(cancel: &AtomicBool) -> Result<()> {
@@ -193,6 +293,354 @@ fn audio_filter(
     )
 }
 
+type Sample<'a> = (&'a [i64], Range<i64>);
+
+/// Picks the densest run of cues in each part of the film, with the audio needed to search them.
+/// Expects distinct, ascending times.
+fn sample_windows(times: &[i64], duration_ms: i64) -> Option<Vec<Sample<'_>>> {
+    if times.len() < 2 * SAMPLE_PARTS * SAMPLE_CUES {
+        return None;
+    }
+    let mut samples = Vec::with_capacity(SAMPLE_PARTS);
+    for part in 0..SAMPLE_PARTS {
+        let section =
+            &times[part * times.len() / SAMPLE_PARTS..(part + 1) * times.len() / SAMPLE_PARTS];
+        let run = section
+            .windows(SAMPLE_CUES)
+            .min_by_key(|run| run[SAMPLE_CUES - 1] - run[0])?;
+        // Whole seconds keep every window on the voice frame grid.
+        let start = (run[0] - SEARCH_MS).max(0) / 1000 * 1000;
+        let end = (run[SAMPLE_CUES - 1] + SEARCH_MS + 1000).min(duration_ms);
+        if start >= end {
+            return None;
+        }
+        samples.push((run, start..end));
+    }
+    let sampled: i64 = samples
+        .iter()
+        .map(|(_, window)| window.end - window.start)
+        .sum();
+    (sampled <= duration_ms / 2).then_some(samples)
+}
+
+/// Fits timing from dialogue sampled across the film. `None` means the full audio is needed.
+fn sample_fit(
+    video: &Path,
+    audio: &Audio,
+    media: &Media,
+    times: &[i64],
+    reference: &[i64],
+    tools: &Tools,
+    Task { progress, cancel }: Task<'_>,
+) -> Result<Option<(f64, i64, Vec<i64>)>> {
+    let mut times = times.to_vec();
+    times.dedup();
+    let Some(samples) = sample_windows(&times, media.duration_ms) else {
+        return Ok(None);
+    };
+    let (runs, windows): (Vec<_>, Vec<_>) = samples.into_iter().unzip();
+    let filter = audio_filter(
+        video,
+        audio.index,
+        media::audio_channel_count(media, audio),
+        tools,
+        Task { progress, cancel },
+    )?;
+    let Ok(voices) = read_windows(
+        video,
+        audio.index,
+        filter,
+        &windows,
+        tools,
+        cancel,
+        &|fraction| progress(0.025 + 0.8 * fraction, "음성 확인"),
+    ) else {
+        check_cancel(cancel)?;
+        return Ok(None);
+    };
+    let mut voice = vec![0; (media.duration_ms / FRAME_MS) as usize + 1];
+    place_windows(&mut voice, &windows, &voices);
+    let rise = speech_rise(&voice);
+    let (scale, shift) = propose(&runs, &rise);
+    let Some(local) = window_scores(&times, &windows, &rise, scale, shift) else {
+        return Ok(None);
+    };
+    let Some(residuals) = window_residuals(&local) else {
+        return Ok(None);
+    };
+    let centers: Vec<_> = runs.iter().map(|run| center(run)).collect();
+    let local = centers
+        .iter()
+        .zip(residuals)
+        .map(|(&center, residual)| (center * (scale - 1.0)).round() as i64 + shift + residual)
+        .collect();
+    let fit = Fit {
+        centers,
+        local,
+        scores: Vec::new(),
+    };
+    let Ok(scale) = drift(&times, &fit, reference, cancel) else {
+        check_cancel(cancel)?;
+        return Ok(None);
+    };
+    let mut shifts: Vec<_> = fit
+        .centers
+        .iter()
+        .zip(&fit.local)
+        .map(|(center, &local)| local as f64 - center * (scale - 1.0))
+        .collect();
+    let mut shift = median(&mut shifts).round() as i64;
+    let Some(local) = window_scores(&times, &windows, &rise, scale, shift) else {
+        return Ok(None);
+    };
+    let pooled: Vec<f64> = (0..LOCAL_STEPS)
+        .map(|step| local.iter().map(|scores| scores[step]).sum::<f64>() / local.len() as f64)
+        .collect();
+    let best = peak(&pooled);
+    if pooled[best] < 0.12 {
+        return Ok(None);
+    }
+    shift += local_offset(best);
+    let corrected: Vec<_> = times.iter().map(|&time| scaled(time, scale)).collect();
+    if let Some(refined) = refine_shift(&corrected, reference, shift) {
+        shift = refined;
+    }
+    let Some(residuals) = window_scores(&times, &windows, &rise, scale, shift)
+        .and_then(|local| window_residuals(&local))
+    else {
+        return Ok(None);
+    };
+
+    // A cut before the first sample or after the last one shifts only the cues beyond it.
+    // Search far enough to find where those cues really belong, not just noise near the fit.
+    const EDGE_MS: i64 = 30_000;
+    let edges: Vec<_> = [&times[..SAMPLE_CUES], &times[times.len() - SAMPLE_CUES..]]
+        .iter()
+        .map(|run| {
+            let start = scaled(run[0], scale) + shift - EDGE_MS;
+            let end = scaled(run[SAMPLE_CUES - 1], scale) + shift + EDGE_MS + 1000;
+            start.max(0) / 1000 * 1000..end.min(media.duration_ms)
+        })
+        .collect();
+    if edges.iter().any(|window| window.start >= window.end) {
+        return Ok(None);
+    }
+    // Edge runs can last several minutes. Split them so every decoder has work.
+    const PIECE_MS: i64 = 60_000;
+    let pieces: Vec<_> = edges
+        .iter()
+        .flat_map(|edge| {
+            (edge.start..edge.end)
+                .step_by(PIECE_MS as usize)
+                .map(|start| start..(start + PIECE_MS).min(edge.end))
+        })
+        .collect();
+    let Ok(voices) = read_windows(
+        video,
+        audio.index,
+        filter,
+        &pieces,
+        tools,
+        cancel,
+        &|fraction| progress(0.825 + 0.15 * fraction, "음성 확인"),
+    ) else {
+        check_cancel(cancel)?;
+        return Ok(None);
+    };
+    place_windows(&mut voice, &pieces, &voices);
+    let rise = speech_rise(&voice);
+    let confirmed = [
+        &corrected[..SAMPLE_CUES],
+        &corrected[corrected.len() - SAMPLE_CUES..],
+    ]
+    .iter()
+    .all(|run| {
+        let run: Vec<_> = run.iter().map(|time| time + shift).collect();
+        let mut scores = vec![0i32; SEARCH_STEPS];
+        add_scores(&run, &rise, &mut scores);
+        let first = ((SEARCH_MS - EDGE_MS) / STEP_MS) as usize;
+        let best = first + peak(&scores[first..SEARCH_STEPS - first]);
+        offset(best).abs() <= MAX_RESIDUAL_MS
+    });
+    Ok(confirmed.then_some((scale, shift, residuals)))
+}
+
+/// Copies voice flags into the whole-film timeline.
+fn place_windows(voice: &mut [u8], windows: &[Range<i64>], voices: &[Vec<u8>]) {
+    for (window, flags) in windows.iter().zip(voices) {
+        let start = (window.start / FRAME_MS) as usize;
+        let count = flags.len().min(voice.len() - start);
+        voice[start..start + count].copy_from_slice(&flags[..count]);
+    }
+}
+
+fn center(times: &[i64]) -> f64 {
+    (times[times.len() / 2] as f64 + times[(times.len() - 1) / 2] as f64) * 0.5
+}
+
+fn local_offset(step: usize) -> i64 {
+    step as i64 * STEP_MS - LOCAL_MS
+}
+
+/// Finds the line of offsets with the most speech starts summed over every run. A single run
+/// is too short to stand out across the search range, so the result still needs local checks.
+fn propose(runs: &[&[i64]], rise: &[Vec<i8>; 2]) -> (f64, i64) {
+    const TILT_MS: i64 = 100;
+    const MAX_TILT_MS: i64 = 30_000;
+    let scores: Vec<_> = runs
+        .iter()
+        .map(|run| {
+            let mut scores = vec![0i32; SEARCH_STEPS];
+            add_scores(run, rise, &mut scores);
+            scores
+        })
+        .collect();
+    let centers: Vec<_> = runs.iter().map(|run| center(run)).collect();
+    let middle = (centers[0] + centers[centers.len() - 1]) * 0.5;
+    let half = middle - centers[0];
+    let mut best = (i32::MIN, 0.0, 0);
+    let mut total = vec![0i32; SEARCH_STEPS];
+    // Constant offsets come first, so a tie never introduces drift.
+    for tilt in std::iter::once(0).chain((1..=MAX_TILT_MS / TILT_MS).flat_map(|t| [t, -t])) {
+        let slope = (tilt * TILT_MS) as f64 / half;
+        total.fill(0);
+        for (scores, center) in scores.iter().zip(&centers) {
+            let moved = ((center - middle) * slope / STEP_MS as f64).round() as i64;
+            let from = moved.max(0) as usize;
+            let to = (-moved).max(0) as usize;
+            for (sum, score) in total[to..].iter_mut().zip(&scores[from..]) {
+                *sum += score;
+            }
+        }
+        let step = peak(&total);
+        if total[step] > best.0 {
+            best = (total[step], slope, step);
+        }
+    }
+    let (_, slope, step) = best;
+    (1.0 + slope, offset(step) - (middle * slope).round() as i64)
+}
+
+/// Scores small offsets around a fit in each window, using every cue the fit places inside it.
+fn window_scores(
+    times: &[i64],
+    windows: &[Range<i64>],
+    rise: &[Vec<i8>; 2],
+    scale: f64,
+    shift: i64,
+) -> Option<Vec<[f64; LOCAL_STEPS]>> {
+    const MARGIN_MS: i64 = LOCAL_MS + 500;
+    windows
+        .iter()
+        .map(|window| {
+            let mut scores = [0.0; LOCAL_STEPS];
+            let mut count = 0;
+            for &time in times {
+                let start = scaled(time, scale) + shift;
+                if start < window.start + MARGIN_MS || start >= window.end - MARGIN_MS {
+                    continue;
+                }
+                let first = ((start - LOCAL_MS) / FRAME_MS) as usize;
+                let lane = &rise[first % 2];
+                for (score, &value) in scores.iter_mut().zip(&lane[first / 2..]) {
+                    *score += f64::from(value);
+                }
+                count += 1;
+            }
+            if count < SAMPLE_CUES / 2 {
+                return None;
+            }
+            for score in &mut scores {
+                *score /= (count * VOICE_WINDOW) as f64;
+            }
+            Some(scores)
+        })
+        .collect()
+}
+
+/// Returns each window's best offset, unless one disagrees with the fit or lacks speech starts.
+/// Position rejects different cuts, so the score floor stays low enough for quiet scenes.
+fn window_residuals(windows: &[[f64; LOCAL_STEPS]]) -> Option<Vec<i64>> {
+    windows
+        .iter()
+        .map(|scores| {
+            let best = peak(scores);
+            let residual = local_offset(best);
+            (residual.abs() <= MAX_RESIDUAL_MS && scores[best] >= 0.07).then_some(residual)
+        })
+        .collect()
+}
+
+/// Detects voice in several absolute time ranges at once, in the order given.
+fn read_windows(
+    video: &Path,
+    ordinal: usize,
+    filter: &str,
+    windows: &[Range<i64>],
+    tools: &Tools,
+    cancel: &AtomicBool,
+    report: &(dyn Fn(f32) + Sync),
+) -> Result<Vec<Vec<u8>>> {
+    let total: i64 = windows.iter().map(|window| window.end - window.start).sum();
+    let frames = AtomicUsize::new(0);
+    let next = AtomicUsize::new(0);
+    let read = |window: &Range<i64>| {
+        let mut command = Command::new(&tools.ffmpeg);
+        // Without seek_timestamp, ffmpeg measures -ss from the container's first timestamp.
+        command
+            .args(["-v", "error", "-nostdin", "-seek_timestamp", "1", "-ss"])
+            .arg(format!("{:.3}", window.start as f64 / 1000.))
+            .arg("-t")
+            .arg(format!("{:.3}", (window.end - window.start) as f64 / 1000.))
+            .arg("-i")
+            .arg(video)
+            .args(["-map", &format!("0:a:{ordinal}"), "-af", filter])
+            .args(["-ac", "1", "-f", "s16le", "-"]);
+        run_output(&mut command, "구간 확인 실패", cancel, |out| {
+            let mut seen = 0;
+            read_voice(out, cancel, |count| {
+                let added = count - seen;
+                seen = count;
+                let done = frames.fetch_add(added, Ordering::Relaxed) + added;
+                report((done as f32 * FRAME_MS as f32 / total as f32).min(1.));
+            })
+        })
+    };
+    let decoders = std::thread::available_parallelism()
+        .map_or(1, |cores| cores.get() / 2)
+        .clamp(1, MAX_DECODERS)
+        .min(windows.len());
+    let mut voices = vec![Vec::new(); windows.len()];
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..decoders)
+            .map(|_| {
+                scope.spawn(|| -> Result<Vec<(usize, Vec<u8>)>> {
+                    let mut finished = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(window) = windows.get(index) else {
+                            return Ok(finished);
+                        };
+                        match read(window) {
+                            Ok(voice) => finished.push((index, voice)),
+                            Err(error) => {
+                                next.store(windows.len(), Ordering::Relaxed);
+                                return Err(error);
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            for (index, voice) in worker.join().expect("audio window worker")? {
+                voices[index] = voice;
+            }
+        }
+        Ok(voices)
+    })
+}
+
 // The index contains timing, not speech. Verify an independent set of dense
 // dialogue windows across the entire film before accepting the proposed fit.
 fn verify_samples(
@@ -242,50 +690,28 @@ fn verify_samples(
         tools,
         Task { progress, cancel },
     )?;
+    let ranges: Vec<_> = windows
+        .iter()
+        .map(|starts| starts[0] - 2000..starts[0] + 22_000)
+        .collect();
+    let Ok(voices) = read_windows(
+        video,
+        audio.index,
+        filter,
+        &ranges,
+        tools,
+        cancel,
+        &|fraction| progress(0.03 + 0.90 * fraction, "음성 확인"),
+    ) else {
+        check_cancel(cancel)?;
+        return Ok(None);
+    };
     let mut residuals = Vec::new();
-    for (group, quarter) in windows.as_chunks::<3>().0.iter().enumerate() {
+    for (quarter, voices) in windows.chunks(3).zip(voices.chunks(3)) {
         let mut scores = [0.0; 91];
-        for (j, starts) in quarter.iter().enumerate() {
-            check_cancel(cancel)?;
-            progress(
-                0.03 + 0.90 * (group * 3 + j) as f32 / WINDOWS as f32,
-                "음성 확인",
-            );
+        for (starts, voice) in quarter.iter().zip(voices) {
             let origin = starts[0] - 2000;
-            let mut command = Command::new(&tools.ffmpeg);
-            command
-                .args([
-                    "-v",
-                    "error",
-                    "-nostdin",
-                    "-ss",
-                    &format!("{:.3}", origin as f64 / 1000.),
-                    "-t",
-                    "24",
-                    "-i",
-                ])
-                .arg(video)
-                .args([
-                    "-map",
-                    &format!("0:a:{}", audio.index),
-                    "-af",
-                    filter,
-                    "-ac",
-                    "1",
-                    "-f",
-                    "s16le",
-                    "-",
-                ]);
-            let voice = match run_output(&mut command, "구간 확인 실패", cancel, |out| {
-                read_voice(out, cancel, |_| {})
-            }) {
-                Ok(v) => v,
-                Err(_) => {
-                    check_cancel(cancel)?;
-                    return Ok(None);
-                }
-            };
-            let rise = speech_rise(&voice);
+            let rise = speech_rise(voice);
             for &start in *starts {
                 let frame = ((start - origin) / FRAME_MS) as usize;
                 if frame + 90 >= voice.len() {
@@ -505,6 +931,197 @@ fn estimate(
     Ok((scale, shift, residuals))
 }
 
+struct Section {
+    cues: Range<usize>,
+    shift: i64,
+    residuals: Vec<i64>,
+}
+
+/// Places a cut where the video lacks `missing` ms of the subtitles' footage, or has extra footage
+/// if negative. Returns the end of the cues before it and the start of those after it. Cues in
+/// between belong to the missing footage.
+fn place_cut(
+    times: &[i64],
+    rise: &[Vec<i8>; 2],
+    cues: Range<usize>,
+    shift: i64,
+    missing: i64,
+) -> (usize, usize) {
+    // Dropping a line needs evidence, but less than a true match provides.
+    const DROP_COST: i32 = VOICE_WINDOW as i32 / 4;
+    let score = |time: i64| {
+        let frame = time.div_euclid(FRAME_MS);
+        usize::try_from(frame).map_or(0, |frame| {
+            rise[frame % 2]
+                .get(frame / 2)
+                .map_or(0, |&value| i32::from(value))
+        })
+    };
+    let before = |cue: usize| score(times[cue] + shift);
+    let after = |cue: usize| score(times[cue] + shift - missing);
+    let mut next = cues.start;
+    let mut total: i32 = cues.clone().map(after).sum();
+    let mut best = (i32::MIN, cues.start, cues.start);
+    for end in cues.start + 1..=cues.end {
+        total += before(end - 1);
+        // The missing footage starts no earlier than the last cue that is kept.
+        while next < cues.end && (next < end || times[next] <= times[end - 1] + missing) {
+            total -= after(next);
+            next += 1;
+        }
+        let score = total - DROP_COST * (next - end) as i32;
+        if score > best.0 {
+            best = (score, end, next);
+        }
+    }
+    (best.1, best.2)
+}
+
+/// Fits subtitles made for a different edit: constant offsets that change at a few cuts.
+/// Every section needs clear speech evidence of its own, or the whole fit is rejected.
+fn split_fit(times: &[i64], rise: &[Vec<i8>; 2], cancel: &AtomicBool) -> Option<Vec<Section>> {
+    // A new section must explain this many more perfect cues than staying at the old offset.
+    const CUT_PENALTY: i32 = 5 * VOICE_WINDOW as i32;
+    const MIN_CUES: usize = 15;
+    const MIN_SCORE: f64 = 0.3;
+    const MIN_MARGIN: f64 = 0.1;
+
+    // Viterbi search over one offset per cue. `cut` marks where switching offsets paid off.
+    let mut total = vec![0i32; SEARCH_STEPS];
+    let mut row = vec![0i32; SEARCH_STEPS];
+    let mut cut = vec![false; times.len() * SEARCH_STEPS];
+    let mut previous = Vec::with_capacity(times.len());
+    for (time, cut) in times.iter().zip(cut.chunks_mut(SEARCH_STEPS)) {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        row.fill(0);
+        add_scores(std::slice::from_ref(time), rise, &mut row);
+        let best = peak(&total);
+        let switched = total[best] - CUT_PENALTY;
+        previous.push(best);
+        for ((total, score), cut) in total.iter_mut().zip(&row).zip(cut) {
+            *cut = *total < switched;
+            *total = (*total).max(switched) + score;
+        }
+    }
+    let mut sections = Vec::new();
+    let mut step = peak(&total);
+    let mut end = times.len();
+    for cue in (0..times.len()).rev() {
+        if cue == 0 || cut[cue * SEARCH_STEPS + step] {
+            sections.push((cue..end, offset(step)));
+            end = cue;
+            step = previous[cue];
+        }
+    }
+    if sections.len() < 2 {
+        return None;
+    }
+    sections.reverse();
+    let scores = |run: &[i64]| {
+        let mut scores = vec![0i32; SEARCH_STEPS];
+        add_scores(run, rise, &mut scores);
+        scores
+    };
+    // Reports whether speech supports an offset, and whether it rules out every other one.
+    let evidence = |cues: &Range<usize>, shift: i64| {
+        let all = scores(&times[cues.clone()]);
+        let best = ((shift + SEARCH_MS) / STEP_MS) as usize;
+        let other = all
+            .iter()
+            .enumerate()
+            .filter(|(step, _)| step.abs_diff(best) > (500 / STEP_MS) as usize)
+            .map(|(_, &score)| score)
+            .fold(0, i32::max);
+        let perfect = (cues.len() * VOICE_WINDOW) as f64;
+        let supported = f64::from(all[best]) >= MIN_SCORE * perfect && shift.abs() < 59_800;
+        let clear = supported
+            && cues.len() >= MIN_CUES
+            && f64::from(all[best] - other) >= MIN_MARGIN * perfect;
+        (supported, clear)
+    };
+    // Short sections can be ambiguous alone, so judge them by the clear ones around them.
+    let mut kept: Vec<(Range<usize>, i64, bool)> = Vec::with_capacity(sections.len());
+    let mut unclear = Vec::new();
+    for (cues, shift) in sections {
+        let (supported, clear) = evidence(&cues, shift);
+        if !clear {
+            unclear.push((cues, shift, supported));
+            continue;
+        }
+        let Some((before, previous, _)) = kept.last_mut() else {
+            if !unclear.is_empty() {
+                return None;
+            }
+            kept.push((cues, shift, true));
+            continue;
+        };
+        // Added footage only pushes cues later, one cut at a time.
+        let mut last = *previous;
+        let stepwise = unclear.iter().all(|(_, step, supported)| {
+            let later = *step > last;
+            last = *step;
+            *supported && later
+        }) && last < shift;
+        if stepwise {
+            kept.extend(
+                unclear
+                    .drain(..)
+                    .map(|(cues, step, _): (_, _, bool)| (cues, step, false)),
+            );
+            kept.push((cues, shift, true));
+            continue;
+        }
+        // Otherwise a few cues matched unrelated speech. They belong to a neighbor, or to a scene
+        // the video lacks. Too many of them would mean the neighbors do not explain the film.
+        let missing = *previous - shift;
+        let ambiguous: usize = unclear.drain(..).map(|(cues, _, _)| cues.len()).sum();
+        if missing <= 0 && ambiguous >= MIN_CUES {
+            return None;
+        }
+        if missing == 0 {
+            before.end = cues.end;
+            continue;
+        }
+        let (end, start) = place_cut(times, rise, before.start..cues.end, *previous, missing);
+        before.end = end;
+        kept.push((start..cues.end, shift, true));
+    }
+    if !unclear.is_empty() || kept.len() < 2 {
+        return None;
+    }
+    kept.into_iter()
+        .map(|(cues, shift, clear)| {
+            if !clear {
+                return Some(Section {
+                    cues,
+                    shift,
+                    residuals: vec![0],
+                });
+            }
+            // Moving a cut may have changed which cues support this section.
+            if !evidence(&cues, shift).1 {
+                return None;
+            }
+            let run = &times[cues.clone()];
+            // Long sections must hold the same offset throughout.
+            let residuals: Vec<_> = run
+                .chunks(run.len().div_ceil((run.len() / 100).max(1)))
+                .map(|part| offset(peak(&scores(part))) - shift)
+                .collect();
+            residuals
+                .iter()
+                .all(|residual| residual.abs() <= MAX_RESIDUAL_MS)
+                .then_some(Section {
+                    cues,
+                    shift,
+                    residuals,
+                })
+        })
+        .collect()
+}
+
 fn speech_rise(voice: &[u8]) -> [Vec<i8>; 2] {
     // Keep each search-grid phase contiguous so score accumulation uses unit-stride loads.
     let mut rise = [
@@ -579,6 +1196,28 @@ fn offset(step: usize) -> i64 {
     step as i64 * STEP_MS - SEARCH_MS
 }
 
+/// Adds the speech rise after each cue at every offset in the search range.
+fn add_scores(times: &[i64], rise: &[Vec<i8>; 2], scores: &mut [i32]) {
+    const FRAME_STEP: i64 = STEP_MS / FRAME_MS;
+    const _: () = assert!(FRAME_STEP == 2);
+    for &time in times {
+        let first = time.div_euclid(FRAME_MS) - SEARCH_MS / FRAME_MS;
+        let lane = &rise[first.rem_euclid(FRAME_STEP) as usize];
+        let first = first.div_euclid(FRAME_STEP);
+        let low = (-first).clamp(0, SEARCH_STEPS as i64) as usize;
+        let high = (lane.len() as i64 - first).clamp(low as i64, SEARCH_STEPS as i64) as usize;
+        if high > low {
+            let index = (first + low as i64) as usize;
+            for (score, &value) in scores[low..high]
+                .iter_mut()
+                .zip(&lane[index..index + high - low])
+            {
+                *score += i32::from(value);
+            }
+        }
+    }
+}
+
 fn measure(
     times: &[i64],
     rise: &[Vec<i8>; 2],
@@ -600,26 +1239,8 @@ fn measure(
         scores.fill(0);
         let count = times.len() / parts + usize::from(part < times.len() % parts);
         let segment = &times[start..start + count];
-        fit.centers
-            .push((segment[count / 2] as f64 + segment[(count - 1) / 2] as f64) * 0.5);
-        const FRAME_STEP: i64 = STEP_MS / FRAME_MS;
-        const _: () = assert!(FRAME_STEP == 2);
-        for &time in segment {
-            let first = time.div_euclid(FRAME_MS) - SEARCH_MS / FRAME_MS;
-            let lane = &rise[first.rem_euclid(FRAME_STEP) as usize];
-            let first = first.div_euclid(FRAME_STEP);
-            let low = (-first).clamp(0, SEARCH_STEPS as i64) as usize;
-            let high = (lane.len() as i64 - first).clamp(low as i64, SEARCH_STEPS as i64) as usize;
-            if high > low {
-                let index = (first + low as i64) as usize;
-                for (score, &value) in scores[low..high]
-                    .iter_mut()
-                    .zip(&lane[index..index + high - low])
-                {
-                    *score += i32::from(value);
-                }
-            }
-        }
+        fit.centers.push(center(segment));
+        add_scores(segment, rise, &mut scores);
         fit.local.push(offset(peak(&scores)));
         let weight = 1.0 / (count * parts * VOICE_WINDOW) as f64;
         for (mean, &score) in fit.scores.iter_mut().zip(&scores) {
@@ -834,22 +1455,24 @@ mod tests {
             .iter()
             .flat_map(|&time| std::iter::repeat_n(time, 10))
             .collect();
-        assert!(verify_samples(
-            Path::new("unneeded.mkv"),
-            &track,
-            &media,
-            &starts,
-            &reference,
-            &Tools {
-                ffprobe: String::new(),
-                ..Tools::default()
-            },
-            Task {
-                progress: PROGRESS,
-                cancel: &AtomicBool::new(false),
-            },
-        )?
-        .is_none());
+        assert!(
+            verify_samples(
+                Path::new("unneeded.mkv"),
+                &track,
+                &media,
+                &starts,
+                &reference,
+                &Tools {
+                    ffprobe: String::new(),
+                    ..Tools::default()
+                },
+                Task {
+                    progress: PROGRESS,
+                    cancel: &AtomicBool::new(false),
+                },
+            )?
+            .is_none()
+        );
         Ok(())
     }
 
@@ -1106,11 +1729,12 @@ mod tests {
                 f64::from(score) / (times.len() * VOICE_WINDOW) as f64
             })
             .collect();
-        assert!(fit
-            .scores
-            .iter()
-            .zip(scalar)
-            .all(|(a, b)| (a - b).abs() < 1e-12));
+        assert!(
+            fit.scores
+                .iter()
+                .zip(scalar)
+                .all(|(a, b)| (a - b).abs() < 1e-12)
+        );
         Ok(())
     }
 
@@ -1134,6 +1758,94 @@ mod tests {
             voice[frame..frame + 45].fill(1);
         }
         (times, voice, starts)
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg"]
+    fn sampled_fit_uses_absolute_time_and_rejects_different_cuts() -> Result<()> {
+        const DELAY_MS: i64 = 5_000;
+        let mut rng = 7u32;
+        let mut time = 70_000;
+        let starts: Vec<i64> = (0..900)
+            .map(|index| {
+                rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                time += 1_000 + i64::from(rng >> 16) % 2_000;
+                // Sparse stretches keep the sampled windows below half the film.
+                if index % 30 == 0 {
+                    time += 45_000;
+                }
+                time
+            })
+            .collect();
+        let duration_ms = time + 70_000;
+        let mut pcm = vec![0u8; ((duration_ms - DELAY_MS) * 32) as usize];
+        for start in &starts {
+            let first = ((start - DELAY_MS) * 16) as usize;
+            for i in 0..8_000 {
+                let phase = i as f64 * 440. * std::f64::consts::TAU / 16_000.;
+                let sample = (phase.sin() * 20_000.) as i16;
+                pcm[(first + i) * 2..][..2].copy_from_slice(&sample.to_le_bytes());
+            }
+        }
+        let dir = tempfile::tempdir()?;
+        let raw = dir.path().join("bursts.pcm");
+        let video = dir.path().join("delayed.mkv");
+        std::fs::write(&raw, pcm)?;
+        let status = Command::new("ffmpeg")
+            .args(["-v", "error", "-itsoffset", "5"])
+            .args(["-f", "s16le", "-ar", "16000", "-i"])
+            .arg(&raw)
+            .args(["-c", "copy"])
+            .arg(&video)
+            .status()?;
+        assert!(status.success());
+
+        let track = Audio {
+            index: 0,
+            language: "eng".into(),
+            name: String::new(),
+            default: true,
+        };
+        let media = Media {
+            duration_ms,
+            audio: vec![track.clone()],
+            tracks: vec![],
+            chapters: serde_json::Value::Null,
+        };
+        let fit = |times: &[i64]| {
+            sample_fit(
+                &video,
+                &track,
+                &media,
+                times,
+                &[],
+                &Tools::default(),
+                Task {
+                    progress: PROGRESS,
+                    cancel: &AtomicBool::new(false),
+                },
+            )
+        };
+
+        let shifted: Vec<_> = starts.iter().map(|start| start + 23_140).collect();
+        let (scale, shift, _) = fit(&shifted)?.expect("constant offset");
+        assert_eq!(scale, 1.0);
+        assert!((shift + 23_140).abs() <= 60, "shift {shift}");
+
+        let drifted: Vec<_> = starts.iter().map(|&start| scaled(start, 0.996)).collect();
+        let (scale, shift, _) = fit(&drifted)?.expect("constant drift");
+        for (&x, &y) in drifted.iter().zip(&starts) {
+            assert!((scaled(x, scale) + shift - y).abs() <= 150);
+        }
+
+        for (cut, gap) in [(40, 1_000), (40, 4_000), (450, 1_000), (860, 4_000)] {
+            let mut recut = shifted.clone();
+            for start in &mut recut[cut..] {
+                *start += gap;
+            }
+            assert!(fit(&recut)?.is_none(), "{gap} ms cut at cue {cut}");
+        }
+        Ok(())
     }
 
     #[test]
@@ -1168,15 +1880,114 @@ mod tests {
         assert!(residuals.iter().all(|r| r.abs() <= 20));
     }
 
+    fn numbered(times: &[i64]) -> Vec<Cue> {
+        times
+            .iter()
+            .enumerate()
+            .map(|(index, &start)| Cue {
+                start,
+                end: start + 900,
+                text: index.to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn split_fit_drops_lines_from_missing_scenes_and_has_no_section_limit() {
+        let (times, mut voice, _) = dialogue(1.0, 0);
+        let cancel = AtomicBool::new(false);
+
+        // The video lacks everything between cue 200 and cue 210.
+        let missing = times[210] - times[200];
+        voice.fill(0);
+        for (cue, time) in times.iter().enumerate() {
+            if !(200..210).contains(&cue) {
+                let time = time - if cue < 200 { 0 } else { missing };
+                let frame = (time / FRAME_MS) as usize;
+                voice[frame..frame + 45].fill(1);
+            }
+        }
+        let sections = split_fit(&times, &speech_rise(&voice), &cancel).unwrap();
+        let (cues, cuts) = correct_sections(numbered(&times), &sections, i64::MAX).unwrap();
+        assert_eq!(cuts.len(), 1);
+        assert!((cuts[0].change_ms + missing).abs() <= 40);
+        let dropped: Vec<usize> = cuts[0].dropped.iter().map(|s| s.parse().unwrap()).collect();
+        assert!((9..=11).contains(&dropped.len()), "{dropped:?}");
+        assert!(dropped.iter().all(|cue| (199..=210).contains(cue)));
+        assert_eq!(cues.len() + dropped.len(), times.len());
+        assert!(cues.windows(2).all(|pair| pair[0].end <= pair[1].start));
+
+        // Twenty added scenes, the way broadcast edits leave a gap at every break.
+        let shift = |cue: usize| (cue / 20) as i64 * 2_000;
+        voice.fill(0);
+        voice.resize(voice.len() + 5_000, 0);
+        for (cue, time) in times.iter().enumerate() {
+            let frame = ((time + shift(cue)) / FRAME_MS) as usize;
+            voice[frame..frame + 45].fill(1);
+        }
+        let sections = split_fit(&times, &speech_rise(&voice), &cancel).unwrap();
+        assert_eq!(sections.len(), 21);
+        let (_, cuts) = correct_sections(numbered(&times), &sections, i64::MAX).unwrap();
+        assert!(
+            cuts.iter()
+                .all(|cut| cut.change_ms > 0 && cut.dropped.is_empty())
+        );
+    }
+
+    #[test]
+    fn split_fit_follows_cuts_and_rejects_unrelated_speech() {
+        let (times, mut voice, _) = dialogue(1.0, 0);
+        let cancel = AtomicBool::new(false);
+        let shift_of = |cue: usize| match cue {
+            0..150 => 1_060,
+            150..180 => 2_900,
+            180..350 => 4_840,
+            _ => 3_980,
+        };
+        voice.fill(0);
+        voice.resize(voice.len() + 1_000, 0);
+        for (cue, time) in times.iter().enumerate() {
+            let frame = ((time + shift_of(cue)) / FRAME_MS) as usize;
+            voice[frame..frame + 45].fill(1);
+        }
+        let rise = speech_rise(&voice);
+        assert!(estimate(times.clone(), &voice, &[], PROGRESS, &cancel).is_err());
+        let sections = split_fit(&times, &rise, &cancel).unwrap();
+        assert_eq!(sections.len(), 4);
+        let cues = numbered(&times);
+        let (cues, cuts) = correct_sections(cues, &sections, i64::MAX).unwrap();
+        let wrong = cues
+            .iter()
+            .filter(|cue| {
+                let index: usize = cue.text.parse().unwrap();
+                (cue.start - times[index] - shift_of(index)).abs() > 40
+            })
+            .count();
+        assert!(wrong <= 3, "{wrong} cues on the wrong side of a cut");
+        assert!(cues.windows(2).all(|pair| pair[0].end <= pair[1].start));
+        assert_eq!(
+            cuts.iter().map(|cut| cut.change_ms > 0).collect::<Vec<_>>(),
+            [true, true, false]
+        );
+        assert!(cuts.iter().all(|cut| cut.dropped.len() <= 1));
+
+        let unrelated: Vec<_> = times.iter().rev().map(|time| times[419] - time).collect();
+        assert!(split_fit(&unrelated, &rise, &cancel).is_none());
+        voice.fill(0);
+        assert!(split_fit(&times, &speech_rise(&voice), &cancel).is_none());
+    }
+
     #[test]
     fn reference_cannot_override_silent_audio() {
         let (times, mut voice, reference) = dialogue(1.0, 480);
         voice.fill(0);
         let result = estimate(times, &voice, &reference, PROGRESS, &AtomicBool::new(false));
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("음성 시작점이 불명확"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("음성 시작점이 불명확")
+        );
     }
 
     #[test]

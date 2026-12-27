@@ -51,6 +51,14 @@ struct Studio {
     scroll: ScrollHandle,
     refreshed: Instant,
     motion_start: Instant,
+    sidebar: bool,
+    controls_seen: Instant,
+    last_pointer: Point<Pixels>,
+    controls_hover: bool,
+    seeking: bool,
+    volume_drag: bool,
+    volume_track: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    last_volume: i32,
 }
 
 impl Studio {
@@ -91,6 +99,14 @@ impl Studio {
             scroll: ScrollHandle::new(),
             refreshed: Instant::now(),
             motion_start: Instant::now(),
+            sidebar: true,
+            controls_seen: Instant::now(),
+            last_pointer: window.mouse_position(),
+            controls_hover: false,
+            seeking: false,
+            volume_drag: false,
+            volume_track: Default::default(),
+            last_volume: 70,
             details: false,
         };
         // Wayland does not propagate the initial titlebar option to the compositor.
@@ -102,12 +118,14 @@ impl Studio {
             view.update(cx, |app, cx| app.request_close(w, cx))
                 .unwrap_or(true)
         });
-        app.workspace_focus.focus(window);
+        app.workspace_focus.focus(window, cx);
         app.launch(launch, window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let mut interval = 20;
             loop {
-                Timer::after(Duration::from_millis(interval)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(interval))
+                    .await;
                 let Ok(ms) = this.update_in(cx, |app, w, cx| app.tick(w, cx)) else {
                     break;
                 };
@@ -129,7 +147,7 @@ impl Studio {
     }
     fn open_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.play(false);
-        self.dialog_focus.focus(w);
+        self.dialog_focus.focus(w, cx);
         if self.editor.is_none() {
             self.editor = Some(settings::Editor::new(&self.prefs, w, cx));
         }
@@ -143,7 +161,7 @@ impl Studio {
         }) {
             self.play(false);
             self.confirm_close = true;
-            self.dialog_focus.focus(w);
+            self.dialog_focus.focus(w, cx);
             cx.notify();
             false
         } else {
@@ -174,6 +192,7 @@ impl Studio {
             return;
         }
         match (ctrl, key.key.as_str()) {
+            (true, "b") => self.sidebar = !self.sidebar,
             (true, "o") => self.pick("", w, cx),
             (true, ",") => self.open_settings(w, cx),
             (true, "s") if self.current().is_some_and(Entry::can_save) => {
@@ -228,6 +247,10 @@ impl Studio {
         self.player_error = None;
         self.playing = false;
         self.details = false;
+        self.controls_hover = false;
+        self.seeking = false;
+        self.volume_drag = false;
+        self.controls_seen = Instant::now();
         if let Some(f) = self.frame.take() {
             let _ = w.drop_image(f);
         }
@@ -247,6 +270,7 @@ impl Studio {
             return;
         }
         let (files, errors) = Files::batch(paths);
+        self.sidebar = true;
         let mut duplicates = 0;
         let mut focus = None;
         for f in files {
@@ -269,14 +293,13 @@ impl Studio {
             self.entries.push(Entry::new(self.next_id, f, &self.prefs));
             self.next_id += 1;
         }
-        if let Some(i) = focus {
-            if !self.playing
-                && self
-                    .current()
-                    .is_none_or(|e| e.preview.is_none() && !e.locked())
-            {
-                self.focus_entry(i, w);
-            }
+        if let Some(i) = focus
+            && !self.playing
+            && self
+                .current()
+                .is_none_or(|e| e.preview.is_none() && !e.locked())
+        {
+            self.focus_entry(i, w);
         }
         self.notice = if !errors.is_empty() {
             Some(format!(
@@ -323,10 +346,10 @@ impl Studio {
         self.notice = None;
     }
     fn retry(&mut self, track: Option<usize>, w: &mut Window) {
-        if let Some(entry) = self.entries.get_mut(self.selected) {
-            if entry.reanalyze(&self.prefs, track) {
-                self.clear_player(w);
-            }
+        if let Some(entry) = self.entries.get_mut(self.selected)
+            && entry.reanalyze(&self.prefs, track)
+        {
+            self.clear_player(w);
         }
     }
     fn apply(&mut self, prefs: Settings, w: &mut Window) {
@@ -335,10 +358,10 @@ impl Studio {
         }
         for e in &mut self.entries {
             if matches!(e.stage, Stage::Waiting | Stage::Idle | Stage::Missing) {
-                if !e.manual_track {
-                    if let Some(m) = &e.media {
-                        e.audio = prefs.choose(&m.audio);
-                    }
+                if !e.manual_track
+                    && let Some(m) = &e.media
+                {
+                    e.audio = prefs.choose(&m.audio);
                 }
                 if e.stage == Stage::Idle && prefs.auto_analyze {
                     e.stage = Stage::Waiting;
@@ -354,12 +377,14 @@ impl Studio {
     }
     fn tick(&mut self, w: &mut Window, cx: &mut Context<Self>) -> u64 {
         #[cfg(target_os = "linux")]
-        if !self.closing && !self.confirm_close && self.editor.is_none() {
-            if let Some(request) = self.session.as_ref().and_then(desktop::Session::next) {
-                w.activate_window();
-                self.launch(request, w, cx);
-                cx.notify();
-            }
+        if !self.closing
+            && !self.confirm_close
+            && self.editor.is_none()
+            && let Some(request) = self.session.as_ref().and_then(desktop::Session::next)
+        {
+            w.activate_window();
+            self.launch(request, w, cx);
+            cx.notify();
         }
         let mut changed = false;
         let mut notice = None;
@@ -369,6 +394,9 @@ impl Studio {
             if prior != entry.stage {
                 notice = match entry.stage {
                     Stage::Failed => Some("처리하지 못한 작업이 있습니다."),
+                    Stage::Ready if entry.missing_subtitles() => {
+                        Some("영상에 자막이 없는 구간이 있을 수 있습니다.")
+                    }
                     Stage::Saved if notice.is_none() => Some("새 MKV를 저장했습니다."),
                     Stage::Ready if notice.is_none() => Some("자막 싱크를 확인할 수 있습니다."),
                     _ => notice,
@@ -429,38 +457,38 @@ impl Studio {
         let Some(entry) = self.entries.get_mut(self.selected) else {
             return 180;
         };
-        if self.player_id != Some(entry.id) {
-            if let Some(p) = &entry.preview {
-                self.player_id = Some(entry.id);
-                match Player::new(
-                    entry.files.video.as_ref().unwrap(),
-                    &p.subtitles,
-                    entry.audio,
-                    &self.prefs.tools,
-                ) {
-                    Ok(mut player) => {
-                        player.volume(self.volume as f64);
-                        player.delay(entry.delay as f64 / 1000.);
-                        player.seek(entry.position);
-                        self.player = Some(player);
-                    }
-                    Err(e) => self.player_error = Some(format!("미리보기 오류 · {e:#}")),
+        if self.player_id != Some(entry.id)
+            && let Some(p) = &entry.preview
+        {
+            self.player_id = Some(entry.id);
+            match Player::new(
+                entry.files.video.as_ref().unwrap(),
+                &p.subtitles,
+                entry.audio,
+                &self.prefs.tools,
+            ) {
+                Ok(mut player) => {
+                    player.volume(self.volume as f64);
+                    player.delay(entry.delay as f64 / 1000.);
+                    player.seek(entry.position);
+                    self.player = Some(player);
                 }
-                cx.notify();
+                Err(e) => self.player_error = Some(format!("미리보기 오류 · {e:#}")),
             }
+            cx.notify();
         }
         if let Some(p) = &mut self.player {
             let checking = p.decoder() == "확인 중";
             match p.tick() {
                 Ok(next) => {
-                    if let Some((bytes, width, height)) = next {
-                        if let Some(buffer) = image::RgbaImage::from_raw(width, height, bytes) {
-                            let frame = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
-                            if let Some(old) = self.frame.replace(frame) {
-                                let _ = w.drop_image(old);
-                            }
-                            cx.notify();
+                    if let Some((bytes, width, height)) = next
+                        && let Some(buffer) = image::RgbaImage::from_raw(width, height, bytes)
+                    {
+                        let frame = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
+                        if let Some(old) = self.frame.replace(frame) {
+                            let _ = w.drop_image(old);
                         }
+                        cx.notify();
                     }
                     if checking != (p.decoder() == "확인 중")
                         || (p.position() - entry.position).abs() > 0.05
@@ -488,14 +516,15 @@ impl Studio {
         }
     }
     fn seek(&mut self, seconds: f64) {
-        if let (Some(p), Some(e)) = (&mut self.player, self.entries.get_mut(self.selected)) {
-            if let Some(m) = &e.media {
-                e.position = seconds.clamp(0., m.duration_ms as f64 / 1000.);
-                p.seek(e.position);
-            }
+        if let (Some(p), Some(e)) = (&mut self.player, self.entries.get_mut(self.selected))
+            && let Some(m) = &e.media
+        {
+            e.position = seconds.clamp(0., m.duration_ms as f64 / 1000.);
+            p.seek(e.position);
         }
     }
     fn play(&mut self, play: bool) {
+        self.controls_seen = Instant::now();
         if let Some(p) = &mut self.player {
             p.play(play);
             self.playing = play;
@@ -562,7 +591,7 @@ impl Studio {
     fn save_all(&mut self) {
         self.play(false);
         for entry in &mut self.entries {
-            if entry.stage == Stage::Ready {
+            if entry.batch_ready() {
                 entry.save(
                     self.prefs.output(entry.files.video.as_ref().unwrap()),
                     &self.prefs,
@@ -627,15 +656,16 @@ fn main() {
             None
         }
     };
-    Application::new()
-        .with_assets(gpui_component_assets::Assets)
+    gpui_platform::application()
+        .with_assets(gpui_kit_assets::AllAssets)
         .run(move |cx| {
             gpui_component::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
-            cx.on_window_closed(|cx| {
+            view::configure_theme(Theme::global_mut(cx));
+            cx.on_window_closed(|cx, _| {
                 // X11 holds the event loop borrow until the close callback returns.
                 cx.spawn(async |cx| {
-                    let _ = cx.update(|cx| {
+                    cx.update(|cx| {
                         if cx.windows().is_empty() {
                             cx.quit();
                         }
@@ -669,7 +699,7 @@ fn main() {
                     cx.new(|cx| Root::new(view, w, cx))
                 },
             )
-            .expect("창을 열 수 없습니다.");
+            .detach_and_log_err(cx);
             cx.activate(true);
         });
 }

@@ -98,7 +98,9 @@ impl Load {
 }
 
 fn poll(requests: Receiver<()>, publish: SyncSender<Sample>) {
-    let mut system = System::new();
+    let Ok(mut system) = System::new() else {
+        return;
+    };
     let usable_cpus = thread::available_parallelism()
         .ok()
         .map(|count| count.get());
