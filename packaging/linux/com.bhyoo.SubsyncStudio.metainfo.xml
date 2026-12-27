@@ -19,6 +19,11 @@
   <content_rating type="oars-1.1"/>
   <supports><control>pointing</control><control>keyboard</control></supports>
   <releases>
+    <release version="0.2.1" date="2026-12-28">
+      <description>
+        <p>Clean up temporary files that a crash left behind, prepare previews without writing subtitles to disk, and explain a damaged settings file. Long notices now show the whole file path.</p>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-12-27">
       <description>
         <p>Preview subtitle timing in a redesigned workspace with a collapsible queue. Align subtitles across different cuts, review uncertain sections and get clearer feedback when a video is damaged.</p>
