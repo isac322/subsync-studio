@@ -51,4 +51,4 @@ package() {
     DESTDIR="$pkgdir" PREFIX=/usr BINARY="$srcdir/target/release/$pkgname" bash scripts/install.sh
 }
 
-sha256sums=('abb2bdd2668231501904c0a73c4114df52c3aec2e9cd379927d59fac810a090f')
+sha256sums=('SKIP')

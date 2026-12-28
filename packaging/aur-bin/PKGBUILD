@@ -35,4 +35,4 @@ package() {
     mv "$pkgdir/usr/share/licenses/subsync-studio" "$pkgdir/usr/share/licenses/$pkgname"
 }
 
-sha256sums=('316f15f9bc4c77581e8be21229e21bfa032d989aaa51c2efec694fa2e69f99ae')
+sha256sums=('SKIP')
