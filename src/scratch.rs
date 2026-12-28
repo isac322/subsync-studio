@@ -266,6 +266,18 @@ mod owner {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        /// Commands started by other tests briefly inherit open files, and their locks,
+        /// between fork and exec. Recovery skips such records and gets them on a later run.
+        fn recover_released(root: &Path, record: &Path) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            recover_in(root);
+            while record.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                recover_in(root);
+            }
+        }
+
         #[test]
         fn cleanup_waits_for_both_users_and_skips_unrelated_files() -> Result<()> {
             let root = tempfile::tempdir()?;
@@ -291,7 +303,7 @@ mod owner {
             recover_in(root.path());
             assert!(scratch.exists());
             drop(app);
-            recover_in(root.path());
+            recover_released(root.path(), &record);
             assert!(
                 !scratch.exists() && !record.exists() && !folder.join("corrected.srt").exists()
             );
@@ -315,7 +327,7 @@ mod owner {
             recover_in(root.path());
             assert!(record.exists() && folder.join("reference.srt").exists());
             fs::write(folder.join(MARKER), name)?;
-            recover_in(root.path());
+            recover_released(root.path(), &record);
             assert!(!folder.exists() && !record.exists());
             Ok(())
         }
