@@ -39,14 +39,14 @@ jobs:
         env:
           TAG: ${{ inputs.tag }}
         run: |
-          docker run --rm -v "$PWD/packaging/aur:/project/packaging/aur" \
+          docker run --rm -v "$PWD/packaging:/project/packaging" \
             -v "$PWD/scripts:/project/scripts:ro" -e TAG -e BUILDER_UID="$(id -u)" \
             archlinux:base-devel bash -euc '
               pacman -Syu --noconfirm --needed namcap
               useradd --no-create-home --uid "$BUILDER_UID" --home-dir /tmp builder
               runuser -u builder -- /project/scripts/update-aur.sh "$TAG"
             '
-      - name: Test the exact subtree and record metadata
+      - name: Test the exact subtrees and record metadata
         id: stage
         env:
           TAG: ${{ inputs.tag }}
@@ -54,13 +54,15 @@ jobs:
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add -- packaging/aur/PKGBUILD packaging/aur/.SRCINFO
+          git add -- packaging/aur{,-bin}/{PKGBUILD,.SRCINFO}
           if ! git diff --cached --quiet; then
-            git commit -m "Update AUR recipe for $TAG" -- packaging/aur
+            git commit -m "Update AUR recipes for $TAG"
           fi
-          git init --bare "$RUNNER_TEMP/aur.git"
-          scripts/push-aur.sh "$RUNNER_TEMP/aur.git"
-          git --git-dir="$RUNNER_TEMP/aur.git" ls-tree -r master
+          for recipe in aur aur-bin; do
+            git init --bare "$RUNNER_TEMP/$recipe.git"
+            scripts/push-aur.sh "$recipe" "$RUNNER_TEMP/$recipe.git"
+            git --git-dir="$RUNNER_TEMP/$recipe.git" ls-tree -r master
+          done
           if [[ $PUBLISH == true ]]; then
             git push origin HEAD:refs/heads/main
           fi
@@ -79,7 +81,7 @@ jobs:
           ref: ${{ needs.prepare.outputs.commit }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Publish only the package subtree
+      - name: Publish only the package subtrees
         env:
           AUR_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
         run: |
@@ -93,4 +95,5 @@ jobs:
           ssh-keygen -y -P '' -f "$key" >/dev/null
           echo 'aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN' > "$hosts"
           export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$hosts"
-          scripts/push-aur.sh ssh://aur@aur.archlinux.org/subsync-studio.git
+          scripts/push-aur.sh aur ssh://aur@aur.archlinux.org/subsync-studio.git
+          scripts/push-aur.sh aur-bin ssh://aur@aur.archlinux.org/subsync-studio-bin.git

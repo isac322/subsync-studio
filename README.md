@@ -17,6 +17,8 @@ Match SRT subtitles to dialogue, preview the result and save a new MKV without r
 
 Download the x86-64 package and `SHA256SUMS` from [Releases](https://github.com/isac322/subsync-studio/releases). Verify your download with `sha256sum --ignore-missing -c SHA256SUMS`. Install the local file with `sudo apt install ./subsync-studio-*-x86_64.deb` or `sudo dnf install ./subsync-studio-*-x86_64.rpm`. Some distributions require additional multimedia repositories for FFmpeg, MKVToolNix or libmpv.
 
+On Arch Linux, install [subsync-studio-bin](https://aur.archlinux.org/packages/subsync-studio-bin) from the AUR for the released binary, or [subsync-studio](https://aur.archlinux.org/packages/subsync-studio) to build it from source.
+
 For Nix with flakes enabled, run `nix run github:isac322/subsync-studio`. To build locally, run `nix build .#subsync-studio`. A development shell is available with `nix develop`.
 
 ### Build from source
@@ -56,9 +58,8 @@ CI mounts the build tools and compiled dependencies from snapshots, so a change 
 To release, set the version in `Cargo.toml`, `Cargo.lock` and the AppStream metadata, merge it and push a matching `vX.Y.Z` tag. The [release workflow](.github/workflows/release.yml) builds the packages, requires passing CI on `main` for the same commit and publishes checksummed artifacts.
 
 ### AUR publishing
-The [Arch package](packaging/aur) lives on `main`. Once GitHub publishes a release, [AUR publishing](.github/workflows/aur.yml) downloads the tagged source, updates the checksum, regenerates `.SRCINFO` with `makepkg` and checks the package with `namcap`. A new version resets `pkgrel` to 1. The workflow commits changes to `main` after tagging so the checksum never refers to an archive containing its own digest.
-Only the two package files and their subtree history go to the AUR `master` branch. Divergent history, older versions and checksum changes for an existing version stop publication. The `aur` GitHub environment holds the dedicated `AUR_SSH_PRIVATE_KEY` secret. Its public key must be registered with the AUR maintainer account.
-Install [subsync-studio from the AUR](https://aur.archlinux.org/packages/subsync-studio) with your preferred AUR helper. The package builds from source.
+The Arch packages for [building from source](packaging/aur) and for the [released binary](packaging/aur-bin) live on `main`. Once GitHub publishes a release, [AUR publishing](.github/workflows/aur.yml) downloads the tagged source and the released archive, updates the checksums, regenerates `.SRCINFO` with `makepkg` and checks the packages with `namcap`. A new version resets `pkgrel` to 1. The workflow commits changes to `main` after tagging so the checksum never refers to an archive containing its own digest.
+Only the two files of each package and their subtree history go to its AUR `master` branch. Divergent history, older versions and checksum changes for an existing version stop publication. The `aur` GitHub environment holds the dedicated `AUR_SSH_PRIVATE_KEY` secret. Its public key must be registered with the AUR maintainer account.
 The release workflow starts AUR publishing on `main` but does not wait for it. To retry it, run **Actions → AUR publishing → Run workflow** on `main` with the latest release tag and publishing enabled. Leave publishing disabled for a simulation.
 
 Licensed under [GPL-3.0-or-later](LICENSE). Subsync Studio is independent of the KDE project and other similarly named subtitle applications.
