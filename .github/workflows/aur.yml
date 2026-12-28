@@ -7,11 +7,11 @@ on:
         required: true
         type: string
       publish:
-        description: Push to GitHub main and AUR (off for a local simulation)
+        description: Push to the AUR (off to only check the recipes)
         type: boolean
         default: false
 permissions:
-  contents: write
+  contents: read
 concurrency:
   group: aur-publishing
   cancel-in-progress: false
@@ -20,13 +20,11 @@ jobs:
     if: github.repository == 'isac322/subsync-studio' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    outputs:
-      commit: ${{ steps.stage.outputs.commit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: main
           fetch-depth: 0
+          persist-credentials: false
       - name: Require a published, current release from main
         env:
           GH_TOKEN: ${{ github.token }}
@@ -39,51 +37,43 @@ jobs:
         env:
           TAG: ${{ inputs.tag }}
         run: |
-          docker run --rm -v "$PWD/packaging:/project/packaging" \
-            -v "$PWD/scripts:/project/scripts:ro" -e TAG -e BUILDER_UID="$(id -u)" \
-            archlinux:base-devel bash -euc '
+          for package in subsync-studio subsync-studio-bin; do
+            git clone "https://aur.archlinux.org/$package.git" "aur/$package"
+          done
+          docker run --rm -v "$PWD:/project:ro" -v "$PWD/aur:/aur" \
+            -e TAG -e BUILDER_UID="$(id -u)" archlinux:base-devel bash -euc '
               pacman -Syu --noconfirm --needed namcap
               useradd --no-create-home --uid "$BUILDER_UID" --home-dir /tmp builder
-              runuser -u builder -- /project/scripts/update-aur.sh "$TAG"
+              runuser -u builder -- /project/scripts/update-aur.sh "$TAG" /aur
             '
-      - name: Test the exact subtrees and record metadata
-        id: stage
-        env:
-          TAG: ${{ inputs.tag }}
-          PUBLISH: ${{ inputs.publish }}
-        run: |
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add -- packaging/aur{,-bin}/{PKGBUILD,.SRCINFO}
-          if ! git diff --cached --quiet; then
-            git commit -m "Update AUR recipes for $TAG"
-          fi
-          for recipe in aur aur-bin; do
-            git init --bare "$RUNNER_TEMP/$recipe.git"
-            scripts/push-aur.sh "$recipe" "$RUNNER_TEMP/$recipe.git"
-            git --git-dir="$RUNNER_TEMP/$recipe.git" ls-tree -r master
+          for package in aur/*; do
+            git -C "$package" add --intent-to-add .
+            git -C "$package" diff
           done
-          if [[ $PUBLISH == true ]]; then
-            git push origin HEAD:refs/heads/main
-          fi
-          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: aur-recipes
+          path: |
+            aur/*/PKGBUILD
+            aur/*/.SRCINFO
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
   publish:
     needs: prepare
     if: inputs.publish
     environment: aur
-    permissions:
-      contents: read
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          ref: ${{ needs.prepare.outputs.commit }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Publish only the package subtrees
+          name: aur-recipes
+          path: recipes
+      - name: Publish the changed recipes
         env:
           AUR_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          TAG: ${{ inputs.tag }}
         run: |
           umask 077
           : "${AUR_KEY:?Missing AUR deployment key}"
@@ -95,5 +85,16 @@ jobs:
           ssh-keygen -y -P '' -f "$key" >/dev/null
           echo 'aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN' > "$hosts"
           export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$hosts"
-          scripts/push-aur.sh aur ssh://aur@aur.archlinux.org/subsync-studio.git
-          scripts/push-aur.sh aur-bin ssh://aur@aur.archlinux.org/subsync-studio-bin.git
+          git config --global user.name 'github-actions[bot]'
+          git config --global user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          for package in subsync-studio subsync-studio-bin; do
+            git clone "ssh://aur@aur.archlinux.org/$package.git" "$package"
+            install -m644 "recipes/$package/PKGBUILD" "recipes/$package/.SRCINFO" "$package"
+            git -C "$package" add PKGBUILD .SRCINFO
+            if git -C "$package" diff --cached --quiet; then
+              echo "$package is up to date."
+              continue
+            fi
+            git -C "$package" commit -m "Update to $TAG"
+            git -C "$package" push origin HEAD:refs/heads/master
+          done
