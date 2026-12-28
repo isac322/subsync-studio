@@ -37,6 +37,7 @@ Make sure `~/.local/bin` is in the desktop session's PATH. Open Subsync Studio i
 | Open, save, save as | Ctrl+O, Ctrl+S, Ctrl+Shift+S |
 | Play or pause, seek five seconds | Space, Left/Right |
 | Select or remove a job | Up/Down, Delete |
+| Show or hide the job list | Ctrl+B |
 | Preferences, help, quit | Ctrl+Comma, F1, Ctrl+Q |
 
 ## Timing limits
