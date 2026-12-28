@@ -382,7 +382,6 @@ macro_rules! mpv_api {
     ($($name:ident: $signature:ty),+ $(,)?) => {
         struct Api {
             $($name: $signature,)+
-            _library: Library,
         }
 
         impl Api {
@@ -395,11 +394,14 @@ macro_rules! mpv_api {
                     if version >> 16 != 2 {
                         bail!("libmpv 클라이언트 API 2.x가 필요합니다 (현재 {}.{}).", version >> 16, version & 0xffff);
                     }
-                    Ok(Self {
+                    let api = Self {
                         $($name: *library.get::<$signature>(concat!(stringify!($name), "\0").as_bytes())
                             .with_context(|| concat!("libmpv 기능이 없습니다: ", stringify!($name)))?,)+
-                        _library: library,
-                    })
+                    };
+                    // Threads of libmpv and its dependencies can outlive mpv_terminate_destroy,
+                    // so unloading the library would pull the code out from under them.
+                    std::mem::forget(library);
+                    Ok(api)
                 }
             }
         }
@@ -872,7 +874,6 @@ mod tests {
             text: "Preview".into(),
         }];
         let library = std::env::var("MPV_TEST_LIBRARY").unwrap_or_default();
-        keep_loaded(&library)?;
         let h264_decoder = std::env::var("MPV_TEST_DECODER").ok();
 
         for (codec, pixel_format, expected) in [
@@ -967,7 +968,6 @@ mod tests {
         assert!(status.success());
 
         let library = std::env::var("MPV_TEST_LIBRARY").unwrap_or_default();
-        keep_loaded(&library)?;
         let mut player = Player::open(&video, &external, 1, &library, Some(c"null"))?;
         let frame = frame_at(&mut player, 0.0, false)?;
         let (pixels, width, height) = frame;
@@ -1008,13 +1008,6 @@ mod tests {
         assert!(!player.playing());
         player.seek(0.0);
         assert!(!player.ended());
-        Ok(())
-    }
-
-    /// Closing the last player unloads libmpv while its threads may still run,
-    /// which can crash the tests.
-    fn keep_loaded(library: &str) -> Result<()> {
-        std::mem::forget(Api::load(library)?);
         Ok(())
     }
 
